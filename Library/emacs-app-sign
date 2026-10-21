@@ -1,0 +1,90 @@
+#!/bin/bash
+# Usage: emacs-app-sign APP...
+#
+# Ad-hoc re-sign APP/Contents/MacOS/<CFBundleExecutable> with the bundle's
+# CFBundleIdentifier (org.gnu.Emacs) as its code-signing identifier.
+#
+# The linker ad-hoc signs temacs with an identifier derived from the build
+# UUID ("temacs-55554944<uuid>") and nothing re-signs the bundle afterwards.
+# macOS stores the Local Network privacy decision (System Settings > Privacy
+# & Security > Local Network) against the bundle identifier, but the kernel
+# (NECP) enforces it against the running process's signing identifier.  The
+# two never match, so even with the toggle on, every LAN connection made by
+# Emacs or its subprocesses (shells, ssh, ...) is dropped with "No route to
+# host" (EHOSTUNREACH) while nehelper logs "Local network allowed by
+# preference for Emacs (org.gnu.Emacs)".
+#
+# Sealing the whole bundle is not possible: Contents/MacOS also holds
+# Emacs.sh and Emacs.pdmp, which codesign rejects as unsigned nested code,
+# and the Resources/{lisp,etc,info,man} and native-lisp symlinks point
+# outside the bundle.  codesign treats Contents/MacOS/<CFBundleExecutable>
+# as the bundle itself, so the executable is signed as a standalone copy and
+# renamed back into place; rename(2) leaves running Emacs processes on their
+# old inode.  Running processes keep the old identifier until restarted.
+
+set -euo pipefail
+
+PLISTBUDDY=/usr/libexec/PlistBuddy
+CODESIGN=/usr/bin/codesign
+
+die() {
+    echo "emacs-app-sign: $*" >&2
+    exit 1
+}
+
+# Scratch paths for the app being signed; each app is signed in its own
+# subshell, whose EXIT trap removes them.
+work=
+staged=
+
+cleanup() {
+    if [[ -n $staged ]]; then /bin/rm -f "$staged"; fi
+    if [[ -n $work ]]; then
+        /bin/rm -f "$work"/*
+        /bin/rmdir "$work"
+    fi
+}
+
+signing_identifier() {
+    "$CODESIGN" --display --verbose=1 "$1" 2>&1 | /usr/bin/sed -n 's/^Identifier=//p' || true
+}
+
+sign_app() {
+    local app=${1%/}
+    local plist="$app/Contents/Info.plist"
+    [[ -f $plist ]] || die "$plist not found"
+
+    local bundle_id exe_name
+    bundle_id=$("$PLISTBUDDY" -c "Print :CFBundleIdentifier" "$plist")
+    exe_name=$("$PLISTBUDDY" -c "Print :CFBundleExecutable" "$plist")
+    [[ -n $bundle_id && -n $exe_name ]] || die "$plist lacks CFBundleIdentifier or CFBundleExecutable"
+
+    local exe="$app/Contents/MacOS/$exe_name"
+    [[ -f $exe ]] || die "$exe not found"
+
+    if [[ $(signing_identifier "$exe") == "$bundle_id" ]]; then
+        echo "$exe already signed as $bundle_id"
+        return
+    fi
+
+    work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/emacs-app-sign.XXXXXX")
+    staged="$app/Contents/MacOS/.$exe_name.signing"
+    trap cleanup EXIT
+
+    /bin/cp -p "$exe" "$work/$exe_name"
+    "$CODESIGN" --force --sign - --identifier "$bundle_id" \
+                --preserve-metadata=entitlements,flags,runtime "$work/$exe_name"
+    "$CODESIGN" --verify --strict "$work/$exe_name"
+    /bin/cp -p "$work/$exe_name" "$staged"
+    /bin/mv -f "$staged" "$exe"
+
+    local signed
+    signed=$(signing_identifier "$exe")
+    [[ $signed == "$bundle_id" ]] || die "$exe is signed as '$signed', expected '$bundle_id'"
+    echo "$exe signed as $bundle_id"
+}
+
+[[ $# -gt 0 ]] || die "usage: emacs-app-sign APP..."
+for app in "$@"; do
+    (sign_app "$app")
+done

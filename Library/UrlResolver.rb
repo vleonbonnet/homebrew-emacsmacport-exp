@@ -32,4 +32,8 @@ class UrlResolver
   def icon_url(name)
     "#{@formula_root}/icons/#{name}.icns"
   end
+
+  def library_path(name)
+    "#{@formula_root}/Library/#{name}"
+  end
 end

@@ -196,10 +196,21 @@ class EmacsMacExpAT31 < Formula
       EOS
     end
 
+    # Run by post_install_steps; also usable on a copy in /Applications.
+    libexec.mkpath
+    cp EmacsMacExpAT31.url_resolver.library_path("emacs-app-sign"), libexec
+
     (info/"dir").delete if (info/"dir").exist?
     info.glob("*.info{,.gz}") do |f|
       quiet_system Formula["texinfo"].bin/"install-info", "--quiet", "--info-dir=#{info}", f
     end
+  end
+
+  # Sign the executable as org.gnu.Emacs so the Local Network privacy setting
+  # applies (see Library/emacs-app-sign).  Post-install runs after Homebrew's
+  # own linkage fixes and re-signing, so this identifier is the one that ships.
+  post_install_steps do
+    run "emacs-app-sign", base: :libexec, args: ["{{prefix}}/Emacs.app"]
   end
 
   def caveats
@@ -211,6 +222,12 @@ class EmacsMacExpAT31 < Formula
 
       Emacs.app was installed to:
         #{prefix}
+
+      Its executable is ad-hoc signed with the bundle identifier (org.gnu.Emacs)
+      so that the Local Network privacy setting applies to Emacs and its
+      subprocesses.  Copy the whole app (cp -a / ditto) to keep that signature,
+      or re-apply it to a copy with:
+        #{opt_libexec}/emacs-app-sign /Applications/Emacs.app
 
       To link the application to default App location and CLI scripts, please checkout:
         https://github.com/pkryger/homebrew-emacsmacport-exp/blob/master/docs/emacs-start-helpers.md

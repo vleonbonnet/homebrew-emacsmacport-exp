@@ -21,3 +21,9 @@ https://github.com/d12frosted/homebrew-emacs-plus/blob/c8bb5ccf04f0360c668ade0d7
 ## Icons.rb
 
 This file include the name and hash of all supported icons.
+
+`UrlResolver#library_path` locates files in this directory, such as `emacs-app-sign`.
+
+## emacs-app-sign
+
+Shell script installed to the keg's `libexec` and run by the formulae's `post_install_steps`.  It re-signs `Emacs.app/Contents/MacOS/Emacs` ad-hoc with the bundle's `CFBundleIdentifier` (`org.gnu.Emacs`) instead of the linker's `temacs-<build uuid>` identifier.  macOS stores the Local Network privacy decision against the bundle identifier but the kernel enforces it against the process's signing identifier; without this, LAN connections from Emacs and its subprocesses fail with "No route to host" even when Local Network access is enabled for Emacs.  Re-apply to the keg with `brew postinstall emacs-mac-exp@31`, or to a copied app with `$(brew --prefix emacs-mac-exp@31)/libexec/emacs-app-sign /Applications/Emacs.app`.
