@@ -76,7 +76,7 @@ class EmacsMacExpAT31 < Formula
     # https://bitbucket.org/mituharu/emacs-mac/pull-requests/2/add-multi-tty-support-to-be-on-par-with/diff
     # https://ylluminarious.github.io/2019/05/23/how-to-fix-the-emacs-mac-port-for-multi-tty-access/
     url (EmacsMacExpAT31.url_resolver.patch_url "emacs-mac-31.1-multi-tty"), using: CopyDownloadStrategy
-    sha256 "d8f984ec2f9e7f94821155e729472031dd89f07612fffa23bc8cfde0b1bf9ad6"
+    sha256 "1a507157abc542e06fe16ecbb7a579e1374f6d1469f3c84f76d76c415c625a3d"
   end
 
   patch do

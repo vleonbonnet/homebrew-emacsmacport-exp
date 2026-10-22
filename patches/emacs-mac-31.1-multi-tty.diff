@@ -1,8 +1,8 @@
 diff --git a/lisp/server.el b/lisp/server.el
-index c7165bbc884..26ea5ce0777 100644
+index ac9d776ecdd..da054fe4a90 100644
 --- a/lisp/server.el
 +++ b/lisp/server.el
-@@ -1357,7 +1357,6 @@ server--process-filter-1
+@@ -1346,7 +1346,6 @@ The following commands are accepted by the client:
                   (when (or (and (eq system-type 'windows-nt)
                                  (or (daemonp)
                                      (eq window-system 'w32)))
@@ -11,14 +11,14 @@ index c7165bbc884..26ea5ce0777 100644
                             ;; runs on a Posix host.
                             (equal tty-name "CONOUT$"))
 diff --git a/src/frame.c b/src/frame.c
-index 67a6e2ac079..22ed326381e 100644
+index c45430d3199..59cbd1bf803 100644
 --- a/src/frame.c
 +++ b/src/frame.c
 @@ -1771,12 +1771,8 @@ affects all frames on the same terminal device.  */)
      emacs_abort ();
  #else /* not MSDOS */
  
--#ifdef defined WINDOWSNT || defined HAVE_MACGUI /* This should work now! */
+-#if defined WINDOWSNT || defined HAVE_MACGUI
 -  if (!FRAME_TERMCAP_P (sf)
 -#ifdef HAVE_MACGUI
 -      && sf->output_method != output_initial
@@ -30,7 +30,7 @@ index 67a6e2ac079..22ed326381e 100644
  #endif
  #endif /* not MSDOS */
 diff --git a/src/macterm.c b/src/macterm.c
-index 087b38c0674..452d0be6e75 100644
+index f937dfb6606..84db0b7234f 100644
 --- a/src/macterm.c
 +++ b/src/macterm.c
 @@ -2978,6 +2978,7 @@ mac_mouse_position (struct frame **fp, int insist, Lisp_Object *bar_window,
