@@ -72,14 +72,6 @@ class EmacsMacExpAT31 < Formula
   end
 
   patch do
-    # patch for multi-tty support, see the following links for details
-    # https://bitbucket.org/mituharu/emacs-mac/pull-requests/2/add-multi-tty-support-to-be-on-par-with/diff
-    # https://ylluminarious.github.io/2019/05/23/how-to-fix-the-emacs-mac-port-for-multi-tty-access/
-    url (EmacsMacExpAT31.url_resolver.patch_url "emacs-mac-31.1-multi-tty"), using: CopyDownloadStrategy
-    sha256 "1a507157abc542e06fe16ecbb7a579e1374f6d1469f3c84f76d76c415c625a3d"
-  end
-
-  patch do
     url (EmacsMacExpAT31.url_resolver.patch_url "prefer-typo-ascender-descender-linegap"), using: CopyDownloadStrategy
     sha256 "318395d3869d3479da4593360bcb11a5df08b494b995287074d0d744ec562c17"
   end
