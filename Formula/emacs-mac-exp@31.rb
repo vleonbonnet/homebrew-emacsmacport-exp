@@ -76,6 +76,12 @@ class EmacsMacExpAT31 < Formula
     sha256 "318395d3869d3479da4593360bcb11a5df08b494b995287074d0d744ec562c17"
   end
 
+  # string-glyph-split loops forever when the current buffer is shorter than the string.
+  patch do
+    url (EmacsMacExpAT31.url_resolver.patch_url "emacs-31-find-composition-string-limit"), using: CopyDownloadStrategy
+    sha256 "837336b00908777ab8c37dc72de360d26b95f7f85e3c9b0728886e23f4538a2b"
+  end
+
   # icons
   ICONS_INFO_EXP.each do |icon, iconsha|
     option "with-#{icon}", "Using Emacs icon: #{icon}"

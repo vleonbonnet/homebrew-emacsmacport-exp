@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Valentin Leon <valentin@leon.click>
+Date: Mon, 2 Nov 2026 05:11:12 -0800
+Subject: [PATCH] Bound a string's LIMIT by the string in
+ find-composition-internal
+
+find-composition-internal clipped LIMIT to the current buffer's ZV
+even when searching STRING.  With a displayed current buffer shorter
+than the string, the forward search string-glyph-split asks for turned
+backward and returned the previous composition, so string-glyph-split
+never advanced and allocated without bound, as in batch mode, where
+the displayed *scratch* is empty.
+
+* src/composite.c (Ffind_composition_internal): Clip LIMIT to the
+length of STRING when STRING is non-nil.
+* test/src/composite-tests.el: New file.
+---
+ src/composite.c             | 13 +++++++-----
+ test/src/composite-tests.el | 42 +++++++++++++++++++++++++++++++++++++
+ 2 files changed, 50 insertions(+), 5 deletions(-)
+ create mode 100644 test/src/composite-tests.el
+
+diff --git a/src/composite.c b/src/composite.c
+index e36e1670d8d..6ac8a5bbf52 100644
+--- a/src/composite.c
++++ b/src/composite.c
+@@ -2050,11 +2050,6 @@ DEFUN ("find-composition-internal", Ffind_composition_internal,
+   int id;
+ 
+   EMACS_INT fixed_pos = fix_position (pos);
+-  if (!NILP (limit))
+-    to = clip_to_bounds (PTRDIFF_MIN, fix_position (limit), ZV);
+-  else
+-    to = -1;
+-
+   if (!NILP (string))
+     {
+       CHECK_STRING (string);
+@@ -2068,6 +2063,14 @@ DEFUN ("find-composition-internal", Ffind_composition_internal,
+     }
+   from = fixed_pos;
+ 
++  /* LIMIT is a position in STRING if that is non-nil, so clipping it
++     to the current buffer would turn a forward search backward.  */
++  if (!NILP (limit))
++    to = clip_to_bounds (PTRDIFF_MIN, fix_position (limit),
++			 NILP (string) ? ZV : SCHARS (string));
++  else
++    to = -1;
++
+   if (!find_composition (from, to, &start, &end, &prop, string))
+     {
+       if (((NILP (string)
+diff --git a/test/src/composite-tests.el b/test/src/composite-tests.el
+new file mode 100644
+index 00000000000..e1560a7976b
+--- /dev/null
++++ b/test/src/composite-tests.el
+@@ -0,0 +1,42 @@
++;;; composite-tests.el --- tests for composite.c  -*- lexical-binding:t -*-
++
++;; Copyright (C) 2026 Free Software Foundation, Inc.
++
++;; This file is part of GNU Emacs.
++
++;; GNU Emacs is free software: you can redistribute it and/or modify
++;; it under the terms of the GNU General Public License as published by
++;; the Free Software Foundation, either version 3 of the License, or
++;; (at your option) any later version.
++
++;; GNU Emacs is distributed in the hope that it will be useful,
++;; but WITHOUT ANY WARRANTY; without even the implied warranty of
++;; MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++;; GNU General Public License for more details.
++
++;; You should have received a copy of the GNU General Public License
++;; along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.
++
++;;; Code:
++
++(require 'ert)
++
++(ert-deftest composite-test-string-limit-beyond-buffer ()
++  "A LIMIT in a string is not bounded by the current buffer.
++Clipped to a shorter buffer, LIMIT turned the forward search that
++`string-glyph-split' relies on into a backward one, which found the
++previous composition again, so `string-glyph-split' looped forever."
++  (dolist (cluster '("\N{U+1F44D}\N{U+1F3FD}" "e\N{U+0301}"))
++    (let ((string (concat "a" cluster "b")))
++      (with-current-buffer (window-buffer)
++        (save-restriction
++          (narrow-to-region (point-min) (point-min))
++          ;; Automatic compositions need a displayed current buffer.
++          (skip-unless (find-composition-internal 1 nil string nil))
++          (should (equal (take 2 (find-composition-internal 1 2 string nil))
++                         '(1 3)))
++          (should-not (find-composition-internal 3 4 string nil))
++          (should (equal (string-glyph-split string)
++                         (list "a" cluster "b"))))))))
++
++;;; composite-tests.el ends here
+-- 
+2.54.0 (Apple Git-157)
+
