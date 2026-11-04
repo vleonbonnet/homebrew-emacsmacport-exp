@@ -1,8 +1,12 @@
 #!/bin/bash
-# Usage: emacs-app-sign APP...
+# Usage: emacs-app-sign [--check] APP...
 #
-# Ad-hoc re-sign APP/Contents/MacOS/<CFBundleExecutable> with the bundle's
-# CFBundleIdentifier (org.gnu.Emacs) as its code-signing identifier.
+# Sign each APP bundle with the bundle's CFBundleIdentifier (org.gnu.Emacs)
+# as its code-signing identifier, using the code-signing identity named by
+# EMACS_APP_SIGN_IDENTITY ("Emacs Local Signing" by default) from the
+# keychain, or ad hoc when that identity is not available.  An APP already
+# signed that way is left alone.  With --check, nothing is signed: the exit
+# status says whether every APP is already signed that way.
 #
 # The linker ad-hoc signs temacs with an identifier derived from the build
 # UUID ("temacs-55554944<uuid>") and nothing re-signs the bundle afterwards.
@@ -14,39 +18,62 @@
 # host" (EHOSTUNREACH) while nehelper logs "Local network allowed by
 # preference for Emacs (org.gnu.Emacs)".
 #
-# Sealing the whole bundle is not possible: Contents/MacOS also holds
-# Emacs.sh and Emacs.pdmp, which codesign rejects as unsigned nested code,
-# and the Resources/{lisp,etc,info,man} and native-lisp symlinks point
-# outside the bundle.  codesign treats Contents/MacOS/<CFBundleExecutable>
-# as the bundle itself, so the executable is signed as a standalone copy and
-# renamed back into place; rename(2) leaves running Emacs processes on their
-# old inode.  Running processes keep the old identifier until restarted.
+# The other privacy grants (Files and Folders, Full Disk Access,
+# Accessibility, ...) store the app's designated requirement.  An ad-hoc
+# signature's requirement is its cdhash, which changes with every build, so
+# tccd stops matching the grant ("Failed to match existing code requirement")
+# after each rebuild.  Signed with a certificate, the requirement is
+# 'identifier "org.gnu.Emacs" and certificate leaf = H"<sha1>"', which every
+# build signed with the same identity satisfies.  A self-signed certificate
+# is enough: the keychain need not trust it.
+#
+# The whole bundle is sealed, so it validates with the default flags tccd and
+# the rest of the system use.  Codesign takes every file in Contents/MacOS as
+# nested code, so Emacs.sh and Emacs.pdmp are signed first, their signatures
+# kept in extended attributes (which cp -a and ditto copy).  Changing the
+# bundle afterwards, such as replacing Contents/native-lisp, breaks the seal:
+# sign the final copy.  Symbolic links pointing outside the bundle, as the
+# keg's Resources/{lisp,etc,info,man} and native-lisp do, are sealed as links;
+# only codesign --verify --strict rejects them.
+#
+# No hardened runtime: its library validation refuses the Homebrew libraries
+# Emacs links against, the .eln files it native-compiles and its dynamic
+# modules, none of which carry this identity.
+#
+# Codesign writes each signed file anew and renames it into place.  A process
+# whose executable is unlinked that way keeps running, but macOS then refuses
+# privacy-protected files to it and to everything it started, so an APP whose
+# executable is running is refused: sign it while that program is stopped.
 
 set -euo pipefail
 
 PLISTBUDDY=/usr/libexec/PlistBuddy
 CODESIGN=/usr/bin/codesign
+SECURITY=/usr/bin/security
+LSOF=/usr/sbin/lsof
+IDENTITY_NAME=${EMACS_APP_SIGN_IDENTITY:-Emacs Local Signing}
 
 die() {
     echo "emacs-app-sign: $*" >&2
     exit 1
 }
 
-# Scratch paths for the app being signed; each app is signed in its own
-# subshell, whose EXIT trap removes them.
-work=
-staged=
-
-cleanup() {
-    if [[ -n $staged ]]; then /bin/rm -f "$staged"; fi
-    if [[ -n $work ]]; then
-        /bin/rm -f "$work"/*
-        /bin/rmdir "$work"
-    fi
+warn() {
+    echo "emacs-app-sign: warning: $*" >&2
 }
 
-signing_identifier() {
-    "$CODESIGN" --display --verbose=1 "$1" 2>&1 | /usr/bin/sed -n 's/^Identifier=//p' || true
+# SHA-1 of the code-signing identity named IDENTITY_NAME, or nothing.  The
+# keychain does not trust a self-signed certificate, so the search must not
+# be restricted to valid identities (find-identity -v).  Homebrew's
+# post-install sandbox hides the keychain, where this finds nothing.
+identity_hash() {
+    "$SECURITY" find-identity -p codesigning 2>/dev/null |
+        /usr/bin/awk -v name="\"$IDENTITY_NAME\"" '
+            /^ *[0-9]+\) [0-9A-F]{40} / {
+                line = $0
+                sub(/^ *[0-9]+\) [0-9A-F]{40} /, "", line)
+                if (index(line, name) == 1 && !seen[$2]++) print $2
+            }'
 }
 
 sign_app() {
@@ -62,29 +89,54 @@ sign_app() {
     local exe="$app/Contents/MacOS/$exe_name"
     [[ -f $exe ]] || die "$exe not found"
 
-    if [[ $(signing_identifier "$exe") == "$bundle_id" ]]; then
-        echo "$exe already signed as $bundle_id"
-        return
+    local hashes identity requirement signer
+    hashes=$(identity_hash)
+    if [[ -z $hashes ]]; then
+        identity=-
+        requirement="identifier \"$bundle_id\""
+        signer="ad hoc"
+    elif [[ $hashes == *$'\n'* ]]; then
+        die "several '$IDENTITY_NAME' code-signing identities in the keychain: ${hashes//$'\n'/ }; delete all but one"
+    else
+        identity=$hashes
+        requirement="identifier \"$bundle_id\" and certificate leaf = H\"$identity\""
+        signer="by '$IDENTITY_NAME' ($identity)"
     fi
 
-    work=$(/usr/bin/mktemp -d "${TMPDIR:-/tmp}/emacs-app-sign.XXXXXX")
-    staged="$app/Contents/MacOS/.$exe_name.signing"
-    trap cleanup EXIT
+    if "$CODESIGN" --verify --test-requirement="=$requirement" "$app" 2>/dev/null; then
+        [[ -n $check ]] || echo "$app already signed as $bundle_id"
+        return
+    fi
+    [[ -z $check ]] || die "$app is not signed as $bundle_id $signer"
 
-    /bin/cp -p "$exe" "$work/$exe_name"
-    "$CODESIGN" --force --sign - --identifier "$bundle_id" \
-                --preserve-metadata=entitlements,flags,runtime "$work/$exe_name"
-    "$CODESIGN" --verify --strict "$work/$exe_name"
-    /bin/cp -p "$work/$exe_name" "$staged"
-    /bin/mv -f "$staged" "$exe"
+    [[ $identity != - ]] ||
+        warn "no '$IDENTITY_NAME' code-signing identity in the keychain (or it is unreadable, as in Homebrew's post-install sandbox); signing $app ad hoc, so privacy grants other than Local Network will not survive its next build"
 
-    local signed
-    signed=$(signing_identifier "$exe")
-    [[ $signed == "$bundle_id" ]] || die "$exe is signed as '$signed', expected '$bundle_id'"
-    echo "$exe signed as $bundle_id"
+    local pids
+    pids=$("$LSOF" -t -- "$exe" 2>/dev/null | /usr/bin/paste -sd ' ' -) || true
+    [[ -z $pids ]] || die "$exe is running (PID $pids); sign $app once it has exited"
+
+    local nested
+    for nested in "$app"/Contents/MacOS/*; do
+        [[ $nested != "$exe" && -f $nested && ! -L $nested ]] || continue
+        "$CODESIGN" --force --sign "$identity" --identifier "$bundle_id.${nested##*/}" "$nested"
+    done
+    "$CODESIGN" --force --sign "$identity" --identifier "$bundle_id" \
+                --preserve-metadata=entitlements,flags,runtime "$app"
+
+    "$CODESIGN" --verify --test-requirement="=$requirement" "$app" ||
+        die "$app does not satisfy '$requirement' after signing"
+    echo "$app signed as $bundle_id $signer"
 }
 
-[[ $# -gt 0 ]] || die "usage: emacs-app-sign APP..."
+check=
+if [[ ${1-} == --check ]]; then
+    check=1
+    shift
+fi
+[[ $# -gt 0 ]] || die "usage: emacs-app-sign [--check] APP..."
+status=0
 for app in "$@"; do
-    (sign_app "$app")
+    (sign_app "$app") || status=1
 done
+exit "$status"
