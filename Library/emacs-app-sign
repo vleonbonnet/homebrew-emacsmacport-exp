@@ -4,9 +4,10 @@
 # Sign each APP bundle with the bundle's CFBundleIdentifier (org.gnu.Emacs)
 # as its code-signing identifier, using the code-signing identity named by
 # EMACS_APP_SIGN_IDENTITY ("Emacs Local Signing" by default) from the
-# keychain, or ad hoc when that identity is not available.  An APP already
-# signed that way is left alone.  With --check, nothing is signed: the exit
-# status says whether every APP is already signed that way.
+# keychain, or ad hoc when that identity is not available, with the
+# com.apple.security.get-task-allow entitlement.  An APP already signed that
+# way is left alone.  With --check, nothing is signed: the exit status says
+# whether every APP is already signed that way.
 #
 # The linker ad-hoc signs temacs with an identifier derived from the build
 # UUID ("temacs-55554944<uuid>") and nothing re-signs the bundle afterwards.
@@ -40,6 +41,12 @@
 # Emacs links against, the .eln files it native-compiles and its dynamic
 # modules, none of which carry this identity.
 #
+# The get-task-allow entitlement lets a debugger attach to Emacs without
+# root, so that lldb can watch it and save a core when it crashes: macOS
+# writes no core for it otherwise.  It also lets any process of the same
+# user attach to Emacs and read or change its memory.  The entitlement does
+# not change the designated requirement, so privacy grants still match.
+#
 # Codesign writes each signed file anew and renames it into place.  A process
 # whose executable is unlinked that way keeps running, but macOS then refuses
 # privacy-protected files to it and to everything it started, so an APP whose
@@ -52,6 +59,7 @@ CODESIGN=/usr/bin/codesign
 SECURITY=/usr/bin/security
 LSOF=/usr/sbin/lsof
 IDENTITY_NAME=${EMACS_APP_SIGN_IDENTITY:-Emacs Local Signing}
+GET_TASK_ALLOW=com.apple.security.get-task-allow
 
 die() {
     echo "emacs-app-sign: $*" >&2
@@ -103,11 +111,14 @@ sign_app() {
         signer="by '$IDENTITY_NAME' ($identity)"
     fi
 
+    # A false entitlement fails "exists" too.
+    requirement+=" and entitlement[\"$GET_TASK_ALLOW\"] exists"
+
     if "$CODESIGN" --verify --test-requirement="=$requirement" "$app" 2>/dev/null; then
-        [[ -n $check ]] || echo "$app already signed as $bundle_id"
+        [[ -n $check ]] || echo "$app already signed as $bundle_id with $GET_TASK_ALLOW"
         return
     fi
-    [[ -z $check ]] || die "$app is not signed as $bundle_id $signer"
+    [[ -z $check ]] || die "$app is not signed as $bundle_id $signer with $GET_TASK_ALLOW"
 
     [[ $identity != - ]] ||
         warn "no '$IDENTITY_NAME' code-signing identity in the keychain (or it is unreadable, as in Homebrew's post-install sandbox); signing $app ad hoc, so privacy grants other than Local Network will not survive its next build"
@@ -116,17 +127,25 @@ sign_app() {
     pids=$("$LSOF" -t -- "$exe" 2>/dev/null | /usr/bin/paste -sd ' ' -) || true
     [[ -z $pids ]] || die "$exe is running (PID $pids); sign $app once it has exited"
 
+    # Not local: the EXIT trap runs after sign_app returns, in its subshell.
+    entitlements=$(/usr/bin/mktemp "${TMPDIR:-/tmp}/emacs-app-sign.XXXXXX")
+    trap 'rm -f -- "$entitlements"' EXIT
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' \
+           '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+           "<plist version=\"1.0\"><dict><key>$GET_TASK_ALLOW</key><true/></dict></plist>" > "$entitlements"
+
     local nested
     for nested in "$app"/Contents/MacOS/*; do
         [[ $nested != "$exe" && -f $nested && ! -L $nested ]] || continue
         "$CODESIGN" --force --sign "$identity" --identifier "$bundle_id.${nested##*/}" "$nested"
     done
+    # Signing without --options keeps the hardened runtime off.
     "$CODESIGN" --force --sign "$identity" --identifier "$bundle_id" \
-                --preserve-metadata=entitlements,flags,runtime "$app"
+                --entitlements "$entitlements" "$app"
 
     "$CODESIGN" --verify --test-requirement="=$requirement" "$app" ||
         die "$app does not satisfy '$requirement' after signing"
-    echo "$app signed as $bundle_id $signer"
+    echo "$app signed as $bundle_id $signer with $GET_TASK_ALLOW"
 }
 
 check=
