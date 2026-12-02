@@ -153,6 +153,17 @@ class EmacsMacExpAT31 < Formula
       ENV.runtime_cpu_detection
     end
 
+    # Debug info at the same optimization level, so lldb can read Lisp objects in
+    # a crashed Emacs.  Superenv removes the build's own -g and adds one only in
+    # debug-symbols mode, which also keeps the object files' absolute paths for
+    # dsymutil.  It is set after the check above so that native compilation keeps
+    # its options.
+    if ENV.respond_to? :set_debug_symbols
+      ENV.set_debug_symbols
+    else
+      ENV.append_to_cflags "-g"
+    end
+
     ENV.append_to_cflags "-fobjc-arc" if build.with? "arc"
 
     icons_dir = buildpath/"mac/Emacs.app/Contents/Resources"
@@ -170,6 +181,15 @@ class EmacsMacExpAT31 < Formula
     system "make"
     system "make", "install"
     prefix.install "NEWS-mac"
+
+    # The debug info stays in the object files, which go with the build tree.
+    # dsymutil collects it into Emacs.dSYM, which lldb finds next to the
+    # executable, and which copies of the app take along.  Signing seals it.
+    exe = prefix/"Emacs.app/Contents/MacOS/Emacs"
+    unless Utils.safe_popen_read("nm", "-ap", exe).include?(" OSO ")
+      opoo "#{exe} has no debug map: the build did not compile with -g"
+    end
+    system "dsymutil", exe, "-o", "#{exe}.dSYM"
 
     # Create symlinks in Emacs.app. This needs to happen before installing starter, as the latter requires native-lisp
     # directory in Emacs.app in order to call `emacs --version`.
