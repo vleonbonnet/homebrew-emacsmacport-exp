@@ -30,12 +30,12 @@
 #
 # The whole bundle is sealed, so it validates with the default flags tccd and
 # the rest of the system use.  Codesign takes every file in Contents/MacOS as
-# nested code, so Emacs.sh and Emacs.pdmp are signed first, their signatures
-# kept in extended attributes (which cp -a and ditto copy).  Changing the
-# bundle afterwards, such as replacing Contents/native-lisp, breaks the seal:
-# sign the final copy.  Symbolic links pointing outside the bundle, as the
-# keg's Resources/{lisp,etc,info,man} and native-lisp do, are sealed as links;
-# only codesign --verify --strict rejects them.
+# nested code, so the files there other than the executable, such as Emacs.sh,
+# are signed first, their signatures kept in extended attributes (which cp -a
+# and ditto copy).  Changing the bundle afterwards breaks the seal: sign the
+# final copy.  Codesign refuses a directory in Contents/MacOS, which it
+# takes for a nested bundle, so the formula keeps bin and libexec in Resources
+# and links them from Contents/MacOS; symbolic links are sealed as links.
 #
 # No hardened runtime: its library validation refuses the Homebrew libraries
 # Emacs links against, the .eln files it native-compiles and its dynamic

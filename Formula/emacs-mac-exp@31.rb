@@ -1,5 +1,9 @@
-require_relative "../Library/UrlResolver"
-require_relative "../Library/Icons"
+# Homebrew runs the post-install of a source build from the keg's copy of this
+# file, which has no Library beside it, so that copy loads the tap's.
+library = Pathname(__dir__).parent/"Library"
+library = Tap.fetch("vleonbonnet", "emacsmacport-exp").path/"Library" unless library.directory?
+require (library/"UrlResolver").to_s
+require (library/"Icons").to_s
 
 class EmacsMacExpAT31 < Formula
   desc "YAMAMOTO Mitsuharu's Mac port of GNU Emacs - jdtsmith experimental"
@@ -101,21 +105,16 @@ class EmacsMacExpAT31 < Formula
     end
   end
 
-  def parse_emacs_version
-    ac_init_match=`m4 #{buildpath}/configure.ac`.match(/AC_INIT\(([^)]+)\)/)
-    version_arg=ac_init_match ? ac_init_match[1].split(",")[1] : nil
-    version_match=version_arg&.match(/([0-9.]+)/)
-    version_match ? version_match[1] : `#{bin}/emacs --version`.lines[0].sub(/^GNU Emacs /, "").chomp
-  end
-
   def install
+    # Self-contained: Emacs.app holds its Lisp, data, programs and native code
+    # and finds them relative to itself, so a copy of the app reads nothing from
+    # the keg, which can then be rebuilt or removed while the copy runs.
     args = [
       "--enable-locallisppath=#{HOMEBREW_PREFIX}/share/emacs/site-lisp",
-      "--infodir=#{info}",
-      "--mandir=#{man}",
       "--prefix=#{prefix}",
       "--with-mac",
       "--enable-mac-app=#{prefix}",
+      "--enable-mac-self-contained",
       "--with-gnutls",
     ]
     args << "--with-modules" if build.with? "modules"
@@ -182,6 +181,15 @@ class EmacsMacExpAT31 < Formula
     system "make", "install"
     prefix.install "NEWS-mac"
 
+    # codesign takes each directory in Contents/MacOS for a nested bundle and
+    # refuses to sign the app, so the programs move to Resources, and links in
+    # Contents/MacOS keep the paths Emacs looks them up by.
+    contents_dir = prefix/"Emacs.app/Contents"
+    %w[bin libexec].each do |dir|
+      mv contents_dir/"MacOS"/dir, contents_dir/"Resources"
+      (contents_dir/"MacOS").install_symlink contents_dir/"Resources"/dir
+    end
+
     # The debug info stays in the object files, which go with the build tree.
     # dsymutil collects it into Emacs.dSYM, which lldb finds next to the
     # executable, and which copies of the app take along.  Signing seals it.
@@ -191,36 +199,26 @@ class EmacsMacExpAT31 < Formula
     end
     system "dsymutil", exe, "-o", "#{exe}.dSYM"
 
-    # Create symlinks in Emacs.app. This needs to happen before installing starter, as the latter requires native-lisp
-    # directory in Emacs.app in order to call `emacs --version`.
-    emacs_version = parse_emacs_version
-    contents_dir = prefix/"Emacs.app/Contents"
-    [[lib/"emacs/#{emacs_version}/native-lisp", contents_dir],
-     [share/"emacs/#{emacs_version}/lisp", contents_dir/"Resources"],
-     [share/"emacs/#{emacs_version}/etc", contents_dir/"Resources"],
-     [share/"info", contents_dir/"Resources"],
-     [share/"man", contents_dir/"Resources"]].map do |source, target|
-      target.install_symlink source if (!File.exist? target/File.basename(source)) && (File.exist? source)
-    end
-
-    if build.with? "starter"
-      # Replace the symlink with one that starts GUI
-      # alignment the behavior with cask
-      # borrow the idea from emacs-plus
-      (bin/"emacs").unlink
-      (bin/"emacs").write <<~EOS
-        #!/bin/bash
-        exec #{prefix}/Emacs.app/Contents/MacOS/Emacs.sh "$@"
-      EOS
-    end
+    # Link the app's programs, header and manual pages into the keg, for brew link.
+    # The app locates its bundle from its executable's path, so bin/emacs runs
+    # it through a script rather than a symlink.
+    bin.install_symlink Dir[contents_dir/"MacOS/bin/*"]
+    include.install_symlink contents_dir/"Resources/include/emacs-module.h"
+    man1.install_symlink Dir[contents_dir/"Resources/man/man1/*"]
+    program = build.with?("starter") ? "Emacs.sh" : "Emacs"
+    (bin/"emacs").write <<~EOS
+      #!/bin/bash
+      exec #{prefix}/Emacs.app/Contents/MacOS/#{program} "$@"
+    EOS
 
     # Run by post_install_steps; also usable on a copy in /Applications.
     libexec.mkpath
     cp EmacsMacExpAT31.url_resolver.library_path("emacs-app-sign"), libexec
 
-    (info/"dir").delete if (info/"dir").exist?
-    info.glob("*.info{,.gz}") do |f|
-      quiet_system Formula["texinfo"].bin/"install-info", "--quiet", "--info-dir=#{info}", f
+    app_info = contents_dir/"Resources/info"
+    (app_info/"dir").delete if (app_info/"dir").exist?
+    app_info.glob("*.info{,.gz}") do |f|
+      quiet_system Formula["texinfo"].bin/"install-info", "--quiet", "--info-dir=#{app_info}", f
     end
   end
 
