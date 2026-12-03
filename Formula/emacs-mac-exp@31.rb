@@ -8,6 +8,9 @@ require (library/"Icons").to_s
 class EmacsMacExpAT31 < Formula
   desc "YAMAMOTO Mitsuharu's Mac port of GNU Emacs - jdtsmith experimental"
   homepage "https://www.gnu.org/software/emacs/"
+  # Bumped for a formula-only change to build beside the running keg: Homebrew names a HEAD keg after its commit.
+  revision 1
+  version_scheme 1
 
   @url_resolver = UrlResolver.new(ENV["HOMEBREW_EMACS_MAC_MODE"] || "remote")
   class << self
