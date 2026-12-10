@@ -41,11 +41,12 @@
 # Emacs links against, the .eln files it native-compiles and its dynamic
 # modules, none of which carry this identity.
 #
-# The get-task-allow entitlement lets a debugger attach to Emacs without
-# root, so that lldb can watch it and save a core when it crashes: macOS
-# writes no core for it otherwise.  It also lets any process of the same
-# user attach to Emacs and read or change its memory.  The entitlement does
-# not change the designated requirement, so privacy grants still match.
+# The get-task-allow entitlement lets a process of the same user control
+# Emacs without root, so that a crash watcher can save a core when Emacs
+# crashes (macOS writes none for it) and lldb can attach to it.  It also
+# lets any process of that user read or change the memory of Emacs.  The
+# entitlement does not change the designated requirement, so privacy grants
+# still match.
 #
 # Codesign writes each signed file anew and renames it into place.  A process
 # whose executable is unlinked that way keeps running, but macOS then refuses
