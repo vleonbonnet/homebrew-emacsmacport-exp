@@ -9,7 +9,7 @@ class EmacsMacExpAT31 < Formula
   desc "YAMAMOTO Mitsuharu's Mac port of GNU Emacs - jdtsmith experimental"
   homepage "https://www.gnu.org/software/emacs/"
   # Bumped for a formula-only change to build beside the running keg: Homebrew names a HEAD keg after its commit.
-  revision 2
+  revision 3
   version_scheme 1
 
   @url_resolver = UrlResolver.new(ENV["HOMEBREW_EMACS_MAC_MODE"] || "remote")
@@ -94,6 +94,13 @@ class EmacsMacExpAT31 < Formula
   patch do
     url (EmacsMacExpAT31.url_resolver.patch_url "emacs-31-keep-frame-of-view-out-of-window"), using: CopyDownloadStrategy
     sha256 "f55970ed0ca0d98db9d873bf156ce0f0d51c45136d1d9de29b48a53eab272610"
+  end
+
+  # Emacs hung instead of saving and exiting once its GUI thread had crashed.
+  # Written with an LLM too: keep it in this tap.
+  patch do
+    url (EmacsMacExpAT31.url_resolver.patch_url "emacs-31-shut-down-without-crashed-gui-thread"), using: CopyDownloadStrategy
+    sha256 "d5bac55351fa6f9be991f7ac0bb936e6cec1f93319db0468de320bc15200c6c9"
   end
 
   # icons

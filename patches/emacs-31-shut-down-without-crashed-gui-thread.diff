@@ -1,0 +1,95 @@
+From 6934a5e840950793ff2ec3b2ae05c4325ce1ef2a Mon Sep 17 00:00:00 2001
+From: Valentin Leon <valentin@leon.click>
+Date: Mon, 28 Dec 2026 18:18:09 +0000
+Subject: [PATCH] Do not wait for the GUI thread once it has crashed
+
+Shutting down after the crash, the Lisp thread waited for it forever,
+so Emacs saved no text and never exited.
+---
+ src/lisp.h      |  1 +
+ src/macappkit.m | 20 +++++++++++++++++++-
+ src/sysdep.c    |  4 ++++
+ 3 files changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/src/lisp.h b/src/lisp.h
+index 576376cc5d2..271df6e70c6 100644
+--- a/src/lisp.h
++++ b/src/lisp.h
+@@ -5472,6 +5472,7 @@ extern void mac_release_autorelease_pool (void *);
+ 
+ /* Defined in macappkit.m */
+ extern bool mac_gui_thread_p (void);
++extern bool volatile mac_gui_thread_crashed_p;
+ extern void mac_handle_alarm_signal (void);
+ extern void mac_within_lisp_deferred_if_gui_thread (void (^) (void));
+ 
+diff --git a/src/macappkit.m b/src/macappkit.m
+index 1d846b9f77a..cf11e7f7166 100644
+--- a/src/macappkit.m
++++ b/src/macappkit.m
+@@ -17138,6 +17138,11 @@ - (void)sound:(NSSound *)sound didFinishPlaying:(BOOL)finishedPlaying
+    threads.  */
+ static dispatch_semaphore_t mac_gui_semaphore, mac_lisp_semaphore;
+ 
++/* Whether the GUI thread has crashed.  It then executes no more blocks,
++   so the Lisp thread, which shuts Emacs down, must not wait for it.  */
++
++bool volatile mac_gui_thread_crashed_p;
++
+ /* Queues of blocks to be executed in GUI or Lisp thread
+    respectively.  */
+ static NSMutableArray *mac_gui_queue, *mac_lisp_queue;
+@@ -17247,6 +17252,14 @@ - (void)sound:(NSSound *)sound didFinishPlaying:(BOOL)finishedPlaying
+ 			 void (^block_here) (void))
+ {
+   eassert (!pthread_main_np ());
++
++  if (mac_gui_thread_crashed_p)
++    {
++      if (block_here)
++	block_here ();
++      return;
++    }
++
+   eassert (mac_gui_queue.count <= 1);
+ 
+   [mac_gui_queue enqueue:block_gui];
+@@ -17282,6 +17295,10 @@ - (void)sound:(NSSound *)sound didFinishPlaying:(BOOL)finishedPlaying
+ mac_within_gui_allowing_inner_lisp (void (^block) (void))
+ {
+   eassert (!pthread_main_np ());
++
++  if (mac_gui_thread_crashed_p)
++    return;
++
+   bool __block completed_p = false;
+ 
+   mac_within_gui (^{
+@@ -17504,7 +17521,8 @@ - (void)sound:(NSSound *)sound didFinishPlaying:(BOOL)finishedPlaying
+ 
+   read_all_from_nonblocking_fd (mac_select_fds[0]);
+ 
+-  if (inhibit_window_system || noninteractive || nfds <= mac_select_fds[1]
++  if (inhibit_window_system || noninteractive || mac_gui_thread_crashed_p
++      || nfds <= mac_select_fds[1]
+       || rfds == NULL || !FD_ISSET (mac_select_fds[1], rfds))
+     {
+       fd_set rfds_fallback;
+diff --git a/src/sysdep.c b/src/sysdep.c
+index 10269e4d0ce..e6ff065df19 100644
+--- a/src/sysdep.c
++++ b/src/sysdep.c
+@@ -1771,6 +1771,10 @@ deliver_thread_signal (int sig, signal_handler_t handler)
+     {
+       thread_backtrace_npointers
+ 	= backtrace (thread_backtrace_buffer, BACKTRACE_LIMIT_MAX);
++#ifdef HAVE_MACGUI
++      if (mac_gui_thread_p ())
++	mac_gui_thread_crashed_p = true;
++#endif
+       sigaction (sig, &process_fatal_action, 0);
+       pthread_kill (main_thread_id, sig);
+ 
+-- 
+2.54.0 (Apple Git-157)
+
