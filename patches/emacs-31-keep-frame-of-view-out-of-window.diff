@@ -1,0 +1,76 @@
+From ada7319d604940436aa718f69fd44bd6746d8639 Mon Sep 17 00:00:00 2001
+From: Valentin Leon <valentin@leon.click>
+Date: Mon, 28 Dec 2026 15:56:21 +0000
+Subject: [PATCH] Keep the Emacs frame of a view that is out of its window
+
+Entering full screen, AppKit takes the content view of a window without
+a title bar out of it and resizes it, so the frame looked up through the
+window was NULL, and mac_handle_size_change crashed.
+---
+ src/macappkit.h |  5 +++++
+ src/macappkit.m | 16 ++++++++++++----
+ 2 files changed, 17 insertions(+), 4 deletions(-)
+
+diff --git a/src/macappkit.h b/src/macappkit.h
+index faff4c65d5d..c445f1f598d 100644
+--- a/src/macappkit.h
++++ b/src/macappkit.h
+@@ -851,7 +851,12 @@ typedef NSInteger NSGlyphProperty;
+ 
+   /* Whether the backing size is out of sync with the view size.  */
+   BOOL backingSizeOutOfSync;
++
++  /* Controller of the Emacs frame, which owns this view and clears this
++     when deallocated.  */
++  EmacsFrameController * __unsafe_unretained emacsFrameController;
+ }
++- (void)setEmacsFrameController:(EmacsFrameController *)controller;
+ - (struct frame *)emacsFrame;
+ + (void)globallyDisableUpdateLayer:(BOOL)flag;
+ - (void)lockFocusOnBacking;
+diff --git a/src/macappkit.m b/src/macappkit.m
+index 1d846b9f77a..b71ba02b38c 100644
+--- a/src/macappkit.m
++++ b/src/macappkit.m
+@@ -2681,6 +2681,7 @@ - (void)setupEmacsView
+ 
+       emacsView = [[EmacsView alloc] initWithFrame:frameRect];
+     }
++  [emacsView setEmacsFrameController:self];
+   [emacsView setAutoresizingMask:(NSViewMaxXMargin | NSViewMinYMargin
+ 				  | NSViewWidthSizable | NSViewHeightSizable)];
+   emacsView.layerContentsRedrawPolicy =
+@@ -2973,6 +2974,7 @@ - (void)dealloc
+   [overlayView.layer removeObserver:self forKeyPath:@"sublayers"];
+   [animationLayer removeObserver:self forKeyPath:@"sublayers"];
+   [overlayView.layer removeObserver:self forKeyPath:@"showingBorder"];
++  [emacsView setEmacsFrameController:nil];
+ #if !USE_ARC
+   [savedChildWindowAlphaMap release];
+   [emacsView release];
+@@ -6579,12 +6581,18 @@ + (void)globallyDisableUpdateLayer:(BOOL)flag
+   emacsViewUpdateLayerDisabled = flag;
+ }
+ 
+-- (struct frame *)emacsFrame
++- (void)setEmacsFrameController:(EmacsFrameController *)controller
+ {
+-  EmacsFrameController *frameController =
+-    (EmacsFrameController *) self.window.delegate;
++  emacsFrameController = controller;
++}
++
++/* Do not look for the controller through the window: AppKit takes the
++   content view out of its window, and may resize it there, when a
++   window without a title bar enters full screen.  */
+ 
+-  return frameController.emacsFrame;
++- (struct frame *)emacsFrame
++{
++  return emacsFrameController.emacsFrame;
+ }
+ 
+ - (void)drawRect:(NSRect)aRect
+-- 
+2.54.0 (Apple Git-157)
+

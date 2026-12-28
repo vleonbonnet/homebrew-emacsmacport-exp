@@ -9,7 +9,7 @@ class EmacsMacExpAT31 < Formula
   desc "YAMAMOTO Mitsuharu's Mac port of GNU Emacs - jdtsmith experimental"
   homepage "https://www.gnu.org/software/emacs/"
   # Bumped for a formula-only change to build beside the running keg: Homebrew names a HEAD keg after its commit.
-  revision 1
+  revision 2
   version_scheme 1
 
   @url_resolver = UrlResolver.new(ENV["HOMEBREW_EMACS_MAC_MODE"] || "remote")
@@ -87,6 +87,13 @@ class EmacsMacExpAT31 < Formula
   patch do
     url (EmacsMacExpAT31.url_resolver.patch_url "emacs-31-find-composition-string-limit"), using: CopyDownloadStrategy
     sha256 "837336b00908777ab8c37dc72de360d26b95f7f85e3c9b0728886e23f4538a2b"
+  end
+
+  # Entering full screen crashed Emacs when its frames have no title bar.
+  # Written with an LLM, which emacs-mac refuses: keep it in this tap.
+  patch do
+    url (EmacsMacExpAT31.url_resolver.patch_url "emacs-31-keep-frame-of-view-out-of-window"), using: CopyDownloadStrategy
+    sha256 "f55970ed0ca0d98db9d873bf156ce0f0d51c45136d1d9de29b48a53eab272610"
   end
 
   # icons
