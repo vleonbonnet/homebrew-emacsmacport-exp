@@ -1,0 +1,394 @@
+diff --git a/mps/code/config.h b/mps/code/config.h
+index 5abf6c9825966c2d6099377a3c71543b79266a14..70e355eac8e186125dbec639fe1aee4e246c5285 100644
+--- a/mps/code/config.h
++++ b/mps/code/config.h
+@@ -84,7 +84,8 @@
+ #define CHECKLEVEL      CheckLevelMINIMAL
+ #endif
+ /* no statistic meters */
+-#define CONFIG_LOG
++/* No telemetry: an event reads the clock, several times for each object
++   that moves, and nothing in Emacs reads the events. */
+ 
+ #endif /* CONFIG_VAR_* */
+ 
+@@ -444,6 +445,14 @@
+ 
+ #define ARENA_MINIMUM_COLLECTABLE_SIZE ((Size)1000000)
+ 
++/* ARENA_WORLD_GROWTH is how much the collectable memory grows after a
++ * collection of the world before the next one starts, as a fraction of
++ * what that collection left.  ARENA_WORLD_MINIMUM is the size (in bytes)
++ * below which growth starts no collection. */
++
++#define ARENA_WORLD_GROWTH (0.5)
++#define ARENA_WORLD_MINIMUM ((Size)256 << 20)
++
+ /* ARENA_DEFAULT_COLLECTION_RATE is an estimate of the MPS's
+  * collection rate (in work per second; see <design/type#.work>), for
+  * use in the case where there isn't enough data to use a measured
+diff --git a/mps/code/global.c b/mps/code/global.c
+index 9f9eeb0b8b3da992ab1a22403fcf93f5ab06e6f4..c400172c309b29f79a0f785bf57cf387b239929e 100644
+--- a/mps/code/global.c
++++ b/mps/code/global.c
+@@ -227,6 +227,7 @@ Bool GlobalsCheck(Globals arenaGlobals)
+   CHECKL(arena->tracedWork >= 0.0);
+   CHECKL(arena->tracedTime >= 0.0);
+   /* no check for arena->lastWorldCollect (Clock) */
++  /* no check for arena->worldSize (Size) */
+ 
+   /* can't write a check for arena->epoch */
+   CHECKD(History, ArenaHistory(arena));
+@@ -326,6 +327,7 @@ Res GlobalsInit(Globals arenaGlobals)
+   arena->tracedWork = 0.0;
+   arena->tracedTime = 0.0;
+   arena->lastWorldCollect = ClockNow();
++  arena->worldSize = (Size)0;
+   ShieldInit(ArenaShield(arena));
+ 
+   for (ti = 0; ti < TraceLIMIT; ++ti) {
+@@ -742,7 +744,7 @@ void (ArenaPoll)(Globals globals)
+   EVENT1(ArenaPollBegin, arena);
+ 
+   do {
+-    moreWork = TracePoll(&tracedWork, &worldCollected, globals,
++    moreWork = TracePoll(&tracedWork, &worldCollected, globals, start,
+                          !worldCollected);
+     if (moreWork) {
+       workWasDone = TRUE;
+diff --git a/mps/code/locus.c b/mps/code/locus.c
+index d4fb3a86c64452accd1d00247423889ce05432c5..0189c8323819c933a292dbaf0f83a02f55c2404d 100644
+--- a/mps/code/locus.c
++++ b/mps/code/locus.c
+@@ -825,6 +825,7 @@ void PoolGenFree(PoolGen pgen, Seg seg, Size freeSize, Size oldSize,
+ 
+   PoolGenAccountForFree(pgen, size, oldSize, newSize, deferred);
+ 
++  TraceForgetGenRing(PoolArena(SegPool(seg)), &SegGCSeg(seg)->genRing);
+   RingRemove(&SegGCSeg(seg)->genRing);
+ 
+   SegFree(seg);
+diff --git a/mps/code/mpm.h b/mps/code/mpm.h
+index b1d3fbb1c3c313247b3008a2a7da6a6e4298b585..3a649bf34206424fb104358befdc581534b9ac56 100644
+--- a/mps/code/mpm.h
++++ b/mps/code/mpm.h
+@@ -386,12 +386,13 @@ extern void TraceCondemnStart(Trace trace);
+ extern Res TraceCondemnEnd(double *mortalityReturn, Trace trace);
+ extern Res TraceStart(Trace trace, double mortality, double finishingTime);
+ extern Bool TracePoll(Work *workReturn, Bool *collectWorldReturn,
+-                      Globals globals, Bool collectWorldAllowed);
++                      Globals globals, Clock start, Bool collectWorldAllowed);
+ 
+ extern Rank TraceRankForAccess(Arena arena, Seg seg);
+ extern void TraceSegAccess(Arena arena, Seg seg, AccessSet mode);
+ 
+ extern void TraceAdvance(Trace trace);
++extern void TraceForgetGenRing(Arena arena, Ring genRing);
+ extern Res TraceStartCollectAll(Trace *traceReturn, Arena arena, TraceStartWhy why);
+ extern Res TraceDescribe(Trace trace, mps_lib_FILE *stream, Count depth);
+ 
+diff --git a/mps/code/mpmst.h b/mps/code/mpmst.h
+index 219802505f406a02cce463f933f22ad14131528c..cc5df90ab29227993265e2a27f3d792344d9ca99 100644
+--- a/mps/code/mpmst.h
++++ b/mps/code/mpmst.h
+@@ -446,6 +446,9 @@ typedef struct TraceStruct {
+   Size notCondemned;            /* collectable but not condemned */
+   Size foundation;              /* initial grey set size */
+   Work quantumWork;             /* tracing work to be done in each poll */
++  Bool world;                   /* condemned the whole arena */
++  Ring reclaimGen;              /* generation being reclaimed, in genRing */
++  Ring reclaimSeg;              /* next segment to reclaim, in its segRing */
+   STATISTIC_DECL(Count greySegCount) /* number of grey segments */
+   STATISTIC_DECL(Count greySegMax) /* maximum number of grey segments */
+   STATISTIC_DECL(Count rootScanCount) /* number of roots scanned */
+@@ -808,6 +811,8 @@ typedef struct mps_arena_s {
+   double tracedWork;
+   double tracedTime;
+   Clock lastWorldCollect;
++  Size worldSize;               /* collectable memory left by the last
++                                   collection of the world, or zero */
+ 
+   RingStruct greyRing[RankLIMIT]; /* ring of grey segments at each rank */
+   RingStruct chainRing;         /* ring of chains */
+diff --git a/mps/code/mpmtypes.h b/mps/code/mpmtypes.h
+index 7fdb02730eb7b47f41fa37d7dfe570bab65292a3..cd70f5a56b4150ffd3315bab38d840547536b30a 100644
+--- a/mps/code/mpmtypes.h
++++ b/mps/code/mpmtypes.h
+@@ -371,6 +371,9 @@ enum {
+   X(DYNAMICCRITERION, "dynamic criterion",                              \
+     "Need to start full collection now, or there won't be enough "      \
+     "memory (ArenaAvail) to complete it.")                              \
++  X(GROWTH, "growth",                                                   \
++    "Memory has grown enough since the last full collection: start "    \
++    "another one.")                                                     \
+   X(OPPORTUNISM, "opportunism",                                         \
+     "Opportunism: client predicts plenty of idle time, so start full "  \
+     "collection.")                                                      \
+diff --git a/mps/code/mpsliban.c b/mps/code/mpsliban.c
+index a7927c80cd236e1ac70a55c41c5475e870d2402c..7a824848c29eba06ddbf532c266d48303e90152f 100644
+--- a/mps/code/mpsliban.c
++++ b/mps/code/mpsliban.c
+@@ -131,7 +131,14 @@ mps_clock_t mps_clock(void)
+      has a very wide clock type, trim or truncate it. */
+   assert(sizeof(mps_clock_t) >= sizeof(clock_t));
+ 
++#ifdef __APPLE__
++  /* clock() is a system call here, and the MPS reads the clock for
++     each event, often several times per collected page. */
++  return (mps_clock_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
++                       / (1000000000 / CLOCKS_PER_SEC));
++#else
+   return (mps_clock_t)clock();
++#endif
+ }
+ 
+ 
+diff --git a/mps/code/policy.c b/mps/code/policy.c
+index 54b9867e620ef83d42d9c8171cbc6d427d5133c1..0d8ab4cb80690924281dfed1df630b0a1b53eb43 100644
+--- a/mps/code/policy.c
++++ b/mps/code/policy.c
+@@ -294,9 +294,17 @@ Bool PolicyStartTrace(Trace *traceReturn, Bool *collectWorldReturn,
+     sConsTrace = (Size)((double)sSurvivors + tTracePerScan * TraceWorkFactor);
+     dynamicDeferral = (double)ArenaAvail(arena) - (double)sConsTrace;
+ 
+-    if (dynamicDeferral < 0.0) {
++    /* The dynamic criterion alone lets garbage outside the chains grow
++       until it fills about half of the address space. */
++    if (dynamicDeferral < 0.0
++        || (sCondemned > ARENA_WORLD_MINIMUM
++            && (double)sCondemned
++               > (double)arena->worldSize * (1.0 + ARENA_WORLD_GROWTH))) {
+       /* Start full collection. */
+-      res = TraceStartCollectAll(&trace, arena, TraceStartWhyDYNAMICCRITERION);
++      res = TraceStartCollectAll(&trace, arena,
++                                 dynamicDeferral < 0.0
++                                 ? TraceStartWhyDYNAMICCRITERION
++                                 : TraceStartWhyGROWTH);
+       if (res != ResOK)
+         goto failStart;
+       *collectWorldReturn = TRUE;
+diff --git a/mps/code/seg.c b/mps/code/seg.c
+index 0cc12bf7ac4e4d3be16bd2ad9266b689d1839d4b..3fb9214482b4129856cc66bbd15a24b5c5314eb3 100644
+--- a/mps/code/seg.c
++++ b/mps/code/seg.c
+@@ -1910,6 +1910,7 @@ static Res gcSegMerge(Seg seg, Seg segHi,
+   gcsegHi->summary = RefSetEMPTY;
+   gcsegHi->sig = SigInvalid;
+   RingFinish(&gcsegHi->greyRing);
++  TraceForgetGenRing(PoolArena(SegPool(segHi)), &gcsegHi->genRing);
+   RingRemove(&gcsegHi->genRing);
+   RingFinish(&gcsegHi->genRing);
+ 
+diff --git a/mps/code/trace.c b/mps/code/trace.c
+index bf872e4881d7c76f045f002043ec87cc21cc5ec0..209fdd3256cc7e37ededcdd27784e1600d0ddcf3 100644
+--- a/mps/code/trace.c
++++ b/mps/code/trace.c
+@@ -813,6 +813,9 @@ Res TraceCreate(Trace *traceReturn, Arena arena, TraceStartWhy why)
+   trace->notCondemned = (Size)0;
+   trace->foundation = (Size)0;  /* nothing grey yet */
+   trace->quantumWork = (Work)0; /* computed in TraceStart */
++  trace->world = FALSE;
++  trace->reclaimGen = NULL;     /* set by traceReclaimStart */
++  trace->reclaimSeg = NULL;
+   STATISTIC(trace->greySegCount = (Count)0);
+   STATISTIC(trace->greySegMax = (Count)0);
+   STATISTIC(trace->rootScanCount = (Count)0);
+@@ -943,55 +946,106 @@ void TraceDestroyFinished(Trace trace)
+   STATISTIC(EVENT4(TraceStatReclaim, trace, trace->arena,
+                    trace->reclaimCount, trace->reclaimSize));
+ 
++  if (trace->world)
++    trace->arena->worldSize = ArenaCollectable(trace->arena);
++
+   traceDestroyCommon(trace);
+ }
+ 
+ 
+-/* traceReclaim -- reclaim the remaining objects white for this trace */
++/* traceReclaimStart -- start to reclaim, once nothing is left to scan */
++
++static void traceReclaimStart(Trace trace)
++{
++  GenDesc gen;
++
++  AVER(trace->state == TraceFLIPPED);
++  AVER(!RingIsSingle(&trace->genRing));
++
++  EVENT2(TraceReclaim, trace, trace->arena);
++  trace->reclaimGen = RingNext(&trace->genRing);
++  gen = GenDescOfTraceRing(trace->reclaimGen, trace);
++  AVERT(GenDesc, gen);
++  trace->reclaimSeg = RingNext(&gen->segRing);
++  trace->state = TraceRECLAIM;
++}
++
++
++/* TraceForgetGenRing -- a segment is about to leave its generation
++ *
++ * The mutator runs between the steps of traceReclaim, so the segment that
++ * a trace reclaims next can go away in the meantime. */
++
++void TraceForgetGenRing(Arena arena, Ring genRing)
++{
++  TraceId ti;
++  Trace trace;
++
++  TRACE_SET_ITER(ti, trace, arena->busyTraces, arena)
++    if (trace->reclaimSeg == genRing)
++      trace->reclaimSeg = RingNext(genRing);
++  TRACE_SET_ITER_END(ti, trace, arena->busyTraces, arena);
++}
++
++
++/* traceReclaim -- reclaim the next segment if it is white for this trace
++ *
++ * Finish the trace once every segment of the condemned generations was
++ * visited.  A white segment holds nothing that the mutator can reach, so
++ * the mutator may run while some are left.  Reclaiming them all in one step
++ * takes a time in proportion to the heap. */
+ 
+ static void traceReclaim(Trace trace)
+ {
+   Arena arena;
+-  Ring genNode, genNext;
++  GenDesc gen;
+ 
+   AVER(trace->state == TraceRECLAIM);
+ 
+-
+   arena = trace->arena;
+-  EVENT2(TraceReclaim, trace, arena);
+-  RING_FOR(genNode, &trace->genRing, genNext) {
+-    Ring segNode, segNext;
+-    GenDesc gen = GenDescOfTraceRing(genNode, trace);
+-    AVERT(GenDesc, gen);
+-    RING_FOR(segNode, &gen->segRing, segNext) {
+-      GCSeg gcseg = RING_ELT(GCSeg, genRing, segNode);
+-      Seg seg = &gcseg->segStruct;
+-
+-      /* There shouldn't be any grey stuff left for this trace. */
+-      AVER_CRITICAL(!TraceSetIsMember(SegGrey(seg), trace));
+-      if (TraceSetIsMember(SegWhite(seg), trace)) {
+-        Addr base = SegBase(seg);
+-        AVER_CRITICAL(PoolHasAttr(SegPool(seg), AttrGC));
+-        STATISTIC(++trace->reclaimCount);
+-        SegReclaim(seg, trace);
+-
+-        /* If the segment still exists, it should no longer be white. */
+-        /* Note that the seg returned by this SegOfAddr may not be */
+-        /* the same as the one above, but in that case it's new and */
+-        /* still shouldn't be white for this trace. */
+-
+-        /* The code from the class-specific reclaim methods to */
+-        /* unwhiten the segment could in fact be moved here.   */
+-        {
+-          Seg nonWhiteSeg = NULL;       /* prevents compiler warning */
+-          AVER_CRITICAL(!SegOfAddr(&nonWhiteSeg, arena, base)
+-                        || !TraceSetIsMember(SegWhite(nonWhiteSeg), trace));
+-          UNUSED(nonWhiteSeg); /* <code/mpm.c#check.unused> */
+-        }
++  gen = GenDescOfTraceRing(trace->reclaimGen, trace);
++  AVERT(GenDesc, gen);
++
++  if (trace->reclaimSeg != &gen->segRing) {
++    GCSeg gcseg = RING_ELT(GCSeg, genRing, trace->reclaimSeg);
++    Seg seg = &gcseg->segStruct;
++
++    trace->reclaimSeg = RingNext(trace->reclaimSeg);
++
++    /* There shouldn't be any grey stuff left for this trace. */
++    AVER_CRITICAL(!TraceSetIsMember(SegGrey(seg), trace));
++    if (TraceSetIsMember(SegWhite(seg), trace)) {
++      Addr base = SegBase(seg);
++      AVER_CRITICAL(PoolHasAttr(SegPool(seg), AttrGC));
++      STATISTIC(++trace->reclaimCount);
++      SegReclaim(seg, trace);
++
++      /* If the segment still exists, it should no longer be white. */
++      /* Note that the seg returned by this SegOfAddr may not be */
++      /* the same as the one above, but in that case it's new and */
++      /* still shouldn't be white for this trace. */
++
++      /* The code from the class-specific reclaim methods to */
++      /* unwhiten the segment could in fact be moved here.   */
++      {
++        Seg nonWhiteSeg = NULL;       /* prevents compiler warning */
++        AVER_CRITICAL(!SegOfAddr(&nonWhiteSeg, arena, base)
++                      || !TraceSetIsMember(SegWhite(nonWhiteSeg), trace));
++        UNUSED(nonWhiteSeg); /* <code/mpm.c#check.unused> */
+       }
+     }
++    return;
++  }
++
++  trace->reclaimGen = RingNext(trace->reclaimGen);
++  if (trace->reclaimGen != &trace->genRing) {
++    gen = GenDescOfTraceRing(trace->reclaimGen, trace);
++    AVERT(GenDesc, gen);
++    trace->reclaimSeg = RingNext(&gen->segRing);
++    return;
+   }
+ 
++  trace->reclaimSeg = NULL;
+   trace->state = TraceFINISHED;
+ 
+   ArenaCompact(arena, trace);  /* let arenavm drop chunks */
+@@ -1824,7 +1878,7 @@ void TraceAdvance(Trace trace)
+        * don't expect any other error in a normal GC trace. */
+       AVER(res == ResOK);
+     } else {
+-      trace->state = TraceRECLAIM;
++      traceReclaimStart(trace);
+     }
+     break;
+   }
+@@ -1860,6 +1914,7 @@ Res TraceStartCollectAll(Trace *traceReturn, Arena arena, TraceStartWhy why)
+ 
+   res = TraceCreate(&trace, arena, why);
+   AVER(res == ResOK); /* succeeds because no other trace is busy */
++  trace->world = TRUE;
+ 
+   TraceCondemnStart(trace);
+ 
+@@ -1908,7 +1963,8 @@ Res TraceStartCollectAll(Trace *traceReturn, Arena arena, TraceStartWhy why)
+ /* TracePoll -- Check if there's any tracing work to be done
+  *
+  * Consider starting a trace if none is running; advance the running
+- * trace (if any) by one quantum.
++ * trace (if any) by one quantum, or until the pause time is over since the
++ * poll began at start.
+  *
+  * The collectWorldReturn and collectWorldAllowed arguments are as for
+  * PolicyStartTrace.
+@@ -1918,14 +1974,16 @@ Res TraceStartCollectAll(Trace *traceReturn, Arena arena, TraceStartWhy why)
+  */
+ 
+ Bool TracePoll(Work *workReturn, Bool *collectWorldReturn, Globals globals,
+-               Bool collectWorldAllowed)
++               Clock start, Bool collectWorldAllowed)
+ {
+   Trace trace;
+   Arena arena;
+   Work oldWork, newWork, work, endWork;
++  double pauseClocks;
+ 
+   AVERT(Globals, globals);
+   arena = GlobalsArena(globals);
++  pauseClocks = ArenaPauseTime(arena) * (double)ClocksPerSec();
+ 
+   if (arena->busyTraces != TraceSetEMPTY) {
+     trace = ArenaTrace(arena, (TraceId)0);
+@@ -1941,7 +1999,12 @@ Bool TracePoll(Work *workReturn, Bool *collectWorldReturn, Globals globals,
+   endWork = oldWork + trace->quantumWork;
+   do {
+     TraceAdvance(trace);
+-  } while (trace->state != TraceFINISHED && traceWork(trace) < endWork);
++  } while (trace->state != TraceFINISHED && traceWork(trace) < endWork
++           /* A quantum grows with the heap and can take many times the pause
++              time, so stop when that is over.  What is left waits for the
++              next poll.  No pause time means no limit but the quantum. */
++           && (pauseClocks <= 0.0 || ArenaEmergency(arena)
++               || (double)(ClockNow() - start) < pauseClocks));
+   newWork = traceWork(trace);
+   AVER(newWork >= oldWork);
+   work = newWork - oldWork;

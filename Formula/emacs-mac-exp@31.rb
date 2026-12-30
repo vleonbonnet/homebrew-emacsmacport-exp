@@ -9,7 +9,7 @@ class EmacsMacExpAT31 < Formula
   desc "YAMAMOTO Mitsuharu's Mac port of GNU Emacs - jdtsmith experimental"
   homepage "https://www.gnu.org/software/emacs/"
   # Bumped for a formula-only change to build beside the running keg: Homebrew names a HEAD keg after its commit.
-  revision 3
+  revision 4
   version_scheme 1
 
   @url_resolver = UrlResolver.new(ENV["HOMEBREW_EMACS_MAC_MODE"] || "remote")
@@ -122,7 +122,29 @@ class EmacsMacExpAT31 < Formula
     end
   end
 
+  # Emacs 32's incremental garbage collector, merged into this port, so that Emacs
+  # no longer stops for seconds to collect.  It comes last because it is made on
+  # top of the patches above.  Written with an LLM too: keep it in this tap.
+  patch do
+    url (EmacsMacExpAT31.url_resolver.patch_url "emacs-31-incremental-collector"), using: CopyDownloadStrategy
+    sha256 "e340fbb65e195b42c9bac77c89f2623226282b63c9c1ae6b5d9a96f68d5a9b93"
+  end
+
+  # The library of that collector, from the commit of GNU Emacs that was merged.
+  # Its patch holds each step to its time limit, starts a full collection once
+  # the heap grew by half, and replaces a clock that costs a system call.
+  resource "mps" do
+    url "https://github.com/emacs-mirror/emacs/archive/fff655d52fb3e7a735e03f49a11e54ce1e5bf674.tar.gz"
+    sha256 "eb5c804cb63208744925e7398aa7e296196d5239f487be1bf0abd42f9604051f"
+    patch do
+      url (EmacsMacExpAT31.url_resolver.patch_url "emacs-31-incremental-collector-library"), using: CopyDownloadStrategy
+      sha256 "7ef19baee07d535303d88860a9854664c2558484d57ee858f5aeaa1c5c54c91c"
+    end
+  end
+
   def install
+    resource("mps").stage { (buildpath/"mps").install Dir["mps/*"] }
+
     # Self-contained: Emacs.app holds its Lisp, data, programs and native code
     # and finds them relative to itself, so a copy of the app reads nothing from
     # the keg, which can then be rebuilt or removed while the copy runs.
@@ -133,6 +155,7 @@ class EmacsMacExpAT31 < Formula
       "--enable-mac-app=#{prefix}",
       "--enable-mac-self-contained",
       "--with-gnutls",
+      "--with-mps",
     ]
     args << "--with-modules" if build.with? "modules"
     args << "--with-rsvg" if build.with? "rsvg"
