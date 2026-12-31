@@ -9,7 +9,7 @@ class EmacsMacExpAT31 < Formula
   desc "YAMAMOTO Mitsuharu's Mac port of GNU Emacs - jdtsmith experimental"
   homepage "https://www.gnu.org/software/emacs/"
   # Bumped for a formula-only change to build beside the running keg: Homebrew names a HEAD keg after its commit.
-  revision 4
+  revision 5
   version_scheme 1
 
   @url_resolver = UrlResolver.new(ENV["HOMEBREW_EMACS_MAC_MODE"] || "remote")
@@ -127,7 +127,7 @@ class EmacsMacExpAT31 < Formula
   # top of the patches above.  Written with an LLM too: keep it in this tap.
   patch do
     url (EmacsMacExpAT31.url_resolver.patch_url "emacs-31-incremental-collector"), using: CopyDownloadStrategy
-    sha256 "e340fbb65e195b42c9bac77c89f2623226282b63c9c1ae6b5d9a96f68d5a9b93"
+    sha256 "80995f8b78f7e7b56e37d471e475242f734b509d0c38ba38a426f4c995573ddb"
   end
 
   # The library of that collector, from the commit of GNU Emacs that was merged.

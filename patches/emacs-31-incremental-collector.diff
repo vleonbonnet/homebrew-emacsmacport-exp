@@ -7910,10 +7910,10 @@ index 0000000000000000000000000000000000000000..0a7634c5b47ecf39697c2a1e888a4cb8
 +#endif /* EMACS_IGC_TYPES_H */
 diff --git a/src/igc.c b/src/igc.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..765ea87c07924f75d4b3395b46dcf6a1460ca9a9
+index 0000000000000000000000000000000000000000..b320b9239a0119b9002a981cad0b9c5c9cb47324
 --- /dev/null
 +++ b/src/igc.c
-@@ -0,0 +1,6663 @@
+@@ -0,0 +1,6720 @@
 +/* Incremental and generational GC using MPS.
 +   Copyright (C) 2024-2025 Free Software Foundation, Inc.
 +
@@ -8828,6 +8828,10 @@ index 0000000000000000000000000000000000000000..765ea87c07924f75d4b3395b46dcf6a1
 +
 +  /* Used to temporary clamp of the arena.  */
 +  bool clamped;
++
++  /* True while the profiler's signal handler reads specpdls, whose
++     references must then not move.  */
++  bool specpdl_ambig;
 +
 +  /* The MPS generation chain.  */
 +  mps_chain_t chain;
@@ -11382,7 +11386,10 @@ index 0000000000000000000000000000000000000000..765ea87c07924f75d4b3395b46dcf6a1
 +  size_t align = alignof (union specbinding);
 +  igc_assert (addr_is_aligned (start, align));
 +  igc_assert (addr_is_aligned (end, align));
-+  return root_create_exact (gc, start, end, scan_specpdl, label);
++  mps_rank_t rank
++    = gc->specpdl_ambig ? mps_rank_ambig () : mps_rank_exact ();
++  return root_create (gc, start, end, rank, scan_specpdl, NULL,
++		      gc->specpdl_ambig, label);
 +}
 +
 +static igc_root_list *
@@ -11777,15 +11784,6 @@ index 0000000000000000000000000000000000000000..765ea87c07924f75d4b3395b46dcf6a1
 +  return t;
 +}
 +
-+void *
-+igc_thread_add (struct thread_state *ts)
-+{
-+  eassert ((igc_thread_check_specpdl (ts, ts->m_specpdl - 1), true));
-+  struct igc_thread_list *t = thread_add (ts);
-+  root_create_bc (t);
-+  return t;
-+}
-+
 +static igc_root_list *
 +thread_specpdl_root (struct thread_state *ts)
 +{
@@ -12064,18 +12062,60 @@ index 0000000000000000000000000000000000000000..765ea87c07924f75d4b3395b46dcf6a1
 +  return new_stack;
 +}
 +
-+/* FIXME: During profiling, specpdl has rank ambiguous, but here we
-+   always use rank exact.  Use ambiguous when needed.  */
++/* Make the current thread use the specpdl in PDLVEC, a copy of its
++   current one with room for SIZE entries.  A signal handler can read
++   the specpdl at any point here.  It walks down from specpdl_ptr to
++   specpdl, so change first the one that leaves it nothing to walk.  */
++static void
++replace_specpdl (union specbinding *pdlvec, ptrdiff_t size)
++{
++  struct thread_state *ts = current_thread;
++  union specbinding *start = pdlvec + 1;
++  union specbinding *ptr = start + (ts->m_specpdl_ptr - ts->m_specpdl);
++  union specbinding *volatile *pstart = &ts->m_specpdl;
++  union specbinding *volatile *pptr = &ts->m_specpdl_ptr;
++  if (start > ts->m_specpdl)
++    {
++      *pstart = start;
++      *pptr = ptr;
++    }
++  else
++    {
++      *pptr = ptr;
++      *pstart = start;
++    }
++  ts->m_specpdl_end = pdlvec + size;
++}
++
++/* This is called from eval.c:grow_specpdl_allocation.  */
 +union specbinding *
 +igc_xpalloc_specpdl (union specbinding *pdlvec, ptrdiff_t *pdlvecsize,
 +		     ptrdiff_t nitems_incr_min, ptrdiff_t nitems_max)
 +{
-+  struct igc_root_list *r = root_find (pdlvec);
-+  if (r && r->d.ambig)
-+    /* Not yet implemented.  */
-+    emacs_abort ();
-+  return igc_xpalloc (pdlvec, pdlvecsize, nitems_incr_min, nitems_max,
-+		      sizeof *pdlvec, root_create_specpdl, "specpdl");
++  struct igc *gc = global_igc;
++  if (!gc->specpdl_ambig)
++    return igc_xpalloc (pdlvec, pdlvecsize, nitems_incr_min, nitems_max,
++			sizeof *pdlvec, root_create_specpdl, "specpdl");
++
++  /* The profiler's signal handler reads the old specpdl until the new
++     one replaces it, so free the old one last.  */
++  ptrdiff_t old_size = *pdlvecsize;
++  union specbinding *new_pdlvec
++    = xpalloc (NULL, pdlvecsize, nitems_incr_min, nitems_max,
++	       sizeof *pdlvec);
++  ptrdiff_t new_size = *pdlvecsize;
++  IGC_WITH_CLAMPED (gc)
++    {
++      memcpy (new_pdlvec, pdlvec, old_size * sizeof *pdlvec);
++      memset (new_pdlvec + old_size, 0,
++	      (new_size - old_size) * sizeof *pdlvec);
++      root_create_specpdl (gc, new_pdlvec, new_pdlvec + new_size,
++			   "specpdl");
++      replace_specpdl (new_pdlvec, new_size);
++      igc_destroy_root_with_start (pdlvec);
++    }
++  xfree (pdlvec);
++  return new_pdlvec;
 +}
 +
 +static void
@@ -12109,8 +12149,25 @@ index 0000000000000000000000000000000000000000..765ea87c07924f75d4b3395b46dcf6a1
 +{
 +  struct igc *gc = global_igc;
 +  IGC_WITH_PARKED (gc)
-+    for (igc_thread_list *t = gc->threads; t; t = t->next)
-+      switch_specpdl_rank (gc->arena, t, ambig);
++    {
++      gc->specpdl_ambig = ambig;
++      for (igc_thread_list *t = gc->threads; t; t = t->next)
++	switch_specpdl_rank (gc->arena, t, ambig);
++    }
++}
++
++void *
++igc_thread_add (struct thread_state *ts)
++{
++  struct igc *gc = global_igc;
++  eassert ((igc_thread_check_specpdl (ts, ts->m_specpdl - 1), true));
++  struct igc_thread_list *t = thread_add (ts);
++  root_create_bc (t);
++  /* The profiler can have started or stopped since TS was made.  */
++  if (thread_specpdl_root (ts)->d.ambig != gc->specpdl_ambig)
++    IGC_WITH_PARKED (gc)
++      switch_specpdl_rank (gc->arena, t, gc->specpdl_ambig);
++  return t;
 +}
 +
 +Lisp_Object *
@@ -27393,10 +27450,10 @@ index 0288e3a460e8aa322f208de875020b9fc14727dd..016057c07e5855d9f2f27b720d064c56
    (should (= (sxhash-equal (make-bool-vector 1000 t))
 diff --git a/test/src/igc-tests.el b/test/src/igc-tests.el
 new file mode 100644
-index 0000000000000000000000000000000000000000..5fd052ff769262e2d04de46b6965d75ab26c0e84
+index 0000000000000000000000000000000000000000..e585cf6c8bede178e6870a5f8ea2f74634a20cdc
 --- /dev/null
 +++ b/test/src/igc-tests.el
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,583 @@
 +;;; igc-tests.el --- tests for src/igc.c  -*- lexical-binding: t -*-
 +
 +;; Copyright (C) 2024-2025 Free Software Foundation, Inc.
@@ -27724,6 +27781,63 @@ index 0000000000000000000000000000000000000000..5fd052ff769262e2d04de46b6965d75a
 +    (igc-tests--profiler-1 0.5 5)
 +    (profiler-stop)
 +    (ignore (prin1-to-string (profiler-cpu-profile)))))
++
++(defvar igc-tests--depth 0)
++
++(defun igc-tests--recurse (n)
++  "Bind a variable N times over, with garbage on the way; return the sum."
++  (let ((igc-tests--depth (list n (make-string 10 ?a))))
++    (if (zerop n)
++        (progn (igc--collect) 0)
++      (+ (car igc-tests--depth) (igc-tests--recurse (1- n))))))
++
++(defun igc-tests--recursed-p (n)
++  "Recurse N levels deep; return whether each level kept its binding."
++  (let ((max-lisp-eval-depth 200000))
++    (= (igc-tests--recurse n) (/ (* n (1+ n)) 2))))
++
++(defun igc-tests--recurse-deeper (&optional thread)
++  "Recurse deeper and deeper, each time in a new thread when THREAD."
++  (dolist (n '(1000 4000 16000))
++    (should (if thread
++                (thread-join
++                 (make-thread (lambda () (igc-tests--recursed-p n))))
++              (igc-tests--recursed-p n)))))
++
++(ert-deftest igc-tests-profiler-grows-specpdl ()
++  "The binding stack grows while the profiler samples, and after it stopped."
++  (skip-unless (not (profiler-running-p)))
++  (byte-compile 'igc-tests--recurse)
++  (let ((profiler-sampling-interval 100000))
++    (unwind-protect
++        (dotimes (_ 3)
++          (profiler-start 'cpu)
++          (igc-tests--recurse-deeper)
++          (should (profiler-cpu-log))
++          (profiler-stop)
++          (igc-tests--recurse-deeper))
++      (when (profiler-running-p) (profiler-stop)))))
++
++(ert-deftest igc-tests-profiler-grows-specpdl-of-thread ()
++  "The binding stacks of threads grow while the profiler runs.
++Also those of threads made before it starts or stops, and run after."
++  (skip-unless (not (profiler-running-p)))
++  (byte-compile 'igc-tests--recurse)
++  ;; No sample is taken: a signal handler reading the stack of another
++  ;; thread as that runs can fail an assertion, whatever the collector.
++  (let* ((profiler-sampling-interval (* 1000 1000 1000 1000))
++         (run (lambda () (igc-tests--recursed-p 4000)))
++         (thread (make-thread run)))
++    (unwind-protect
++        (progn
++          (profiler-start 'cpu)
++          (should (thread-join thread))
++          (igc-tests--recurse-deeper t)
++          (setq thread (make-thread run))
++          (profiler-stop)
++          (should (thread-join thread))
++          (igc-tests--recurse-deeper t))
++      (when (profiler-running-p) (profiler-stop)))))
 +
 +(defun igc-tests--emacs-invocation ()
 +  (expand-file-name invocation-name invocation-directory))
