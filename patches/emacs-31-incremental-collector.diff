@@ -7910,10 +7910,10 @@ index 0000000000000000000000000000000000000000..0a7634c5b47ecf39697c2a1e888a4cb8
 +#endif /* EMACS_IGC_TYPES_H */
 diff --git a/src/igc.c b/src/igc.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..b320b9239a0119b9002a981cad0b9c5c9cb47324
+index 0000000000000000000000000000000000000000..077c407e345c932c77c6daf523ad2427f2ec40e7
 --- /dev/null
 +++ b/src/igc.c
-@@ -0,0 +1,6720 @@
+@@ -0,0 +1,6731 @@
 +/* Incremental and generational GC using MPS.
 +   Copyright (C) 2024-2025 Free Software Foundation, Inc.
 +
@@ -11772,12 +11772,22 @@ index 0000000000000000000000000000000000000000..b320b9239a0119b9002a981cad0b9c5c
 +    t->handler_ap = t->dflt_ap;
 +}
 +
-+static struct igc_thread_list *
-+thread_add (struct thread_state *ts)
++/* Register the calling thread with MPS.  On macOS, MPS handles a memory
++   barrier only in a registered thread, so a new thread must call this
++   before it touches any Lisp object, even its own thread_state.  */
++
++void *
++igc_thread_register (void)
 +{
 +  mps_thr_t thr;
 +  mps_res_t res = mps_thread_reg (&thr, global_igc->arena);
 +  IGC_CHECK_RES (res);
++  return thr;
++}
++
++static struct igc_thread_list *
++thread_add (struct thread_state *ts, mps_thr_t thr)
++{
 +  struct igc_thread_list *t = register_thread (global_igc, thr, ts);
 +  root_create_thread (t);
 +  create_thread_aps (&t->d);
@@ -11817,7 +11827,8 @@ index 0000000000000000000000000000000000000000..b320b9239a0119b9002a981cad0b9c5c
 +  igc_assert (current_thread == &main_thread.s);
 +  igc_assert (current_thread->gc_info == NULL);
 +  igc_assert (current_thread->m_stack_bottom == stack_bottom);
-+  struct igc_thread_list *t = thread_add (current_thread);
++  struct igc_thread_list *t
++    = thread_add (current_thread, igc_thread_register ());
 +  current_thread->gc_info = t;
 +  igc_assert (t->d.ts == current_thread);
 +}
@@ -12157,11 +12168,11 @@ index 0000000000000000000000000000000000000000..b320b9239a0119b9002a981cad0b9c5c
 +}
 +
 +void *
-+igc_thread_add (struct thread_state *ts)
++igc_thread_add (struct thread_state *ts, void *thr)
 +{
 +  struct igc *gc = global_igc;
 +  eassert ((igc_thread_check_specpdl (ts, ts->m_specpdl - 1), true));
-+  struct igc_thread_list *t = thread_add (ts);
++  struct igc_thread_list *t = thread_add (ts, thr);
 +  root_create_bc (t);
 +  /* The profiler can have started or stopped since TS was made.  */
 +  if (thread_specpdl_root (ts)->d.ambig != gc->specpdl_ambig)
@@ -14636,10 +14647,10 @@ index 0000000000000000000000000000000000000000..b320b9239a0119b9002a981cad0b9c5c
 +}
 diff --git a/src/igc.h b/src/igc.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..6f56045c2b9edc203d44bf437bb57120e7a6c394
+index 0000000000000000000000000000000000000000..dc06236f5ad9bc0cf6bb9e5b1ed22f4238fcaea9
 --- /dev/null
 +++ b/src/igc.h
-@@ -0,0 +1,183 @@
+@@ -0,0 +1,184 @@
 +/* Fundamental definitions for GNU Emacs Lisp interpreter. -*- coding: utf-8 -*-
 +
 +Copyright (C) 2024-2025 Free Software Foundation, Inc.
@@ -14671,7 +14682,8 @@ index 0000000000000000000000000000000000000000..6f56045c2b9edc203d44bf437bb57120
 +void igc_break (void);
 +void init_igc (void);
 +void syms_of_igc (void);
-+void *igc_thread_add (struct thread_state *ts);
++void *igc_thread_register (void);
++void *igc_thread_add (struct thread_state *ts, void *thr);
 +void igc_thread_remove (void **info);
 +void igc_on_idle (void);
 +void igc_on_pdump_loaded (void *dump_base,
@@ -24669,7 +24681,7 @@ index 1b39ac73cc0d5377cc3284fa45b26ccb175ecec6..dd550db51b3ace039842a24c09d50ba2
    defsubr (&Sframe_terminal);
    defsubr (&Sterminal_live_p);
 diff --git a/src/thread.c b/src/thread.c
-index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..bb1b732b3efe318464c65a3a2817c9e31ea11457 100644
+index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..a9a9fd7b71eb1f50fa59a30bab71c2ad37b3bc99 100644
 --- a/src/thread.c
 +++ b/src/thread.c
 @@ -28,6 +28,10 @@ along with GNU Emacs.  If not, see <https://www.gnu.org/licenses/>.  */
@@ -24843,12 +24855,34 @@ index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..bb1b732b3efe318464c65a3a2817c9e3
  
  
  static void
-@@ -807,7 +826,12 @@ run_thread (void *state)
+@@ -796,18 +815,34 @@ run_thread (void *state)
+ #endif /* defined HAVE_ANDROID && !defined ANDROID_STUBIFY */
+ #endif /* THREADS_ENABLED */
+ 
++#ifdef HAVE_MPS
++  void *mps_thread = igc_thread_register ();
++#endif
++
+   self->m_stack_bottom = self->stack_top = &stack_pos.c;
+   self->thread_id = sys_thread_self ();
+ 
+   if (self->thread_name)
+     sys_thread_set_name (self->thread_name);
+ 
++#ifdef HAVE_MPS
++  /* Switching to this thread swaps the bindings of the previous one,
++     which can run Lisp and allocate.  */
++  sys_mutex_lock (&global_lock);
++  self->gc_info = igc_thread_add (self, mps_thread);
++  post_acquire_global_lock (self);
++#else
+   acquire_global_lock (self);
++#endif
+ 
    /* Put a dummy catcher at top-level so that handlerlist is never NULL.
       This is important since handlerlist->nextfree holds the freelist
       which would otherwise leak every time we unwind back to top-level.   */
 +#ifdef HAVE_MPS
-+  self->gc_info = igc_thread_add (self);
 +  handlerlist_sentinel = igc_make_handler ();
 +#else
    handlerlist_sentinel = xzalloc (sizeof (struct handler));
@@ -24856,7 +24890,7 @@ index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..bb1b732b3efe318464c65a3a2817c9e3
    handlerlist = handlerlist_sentinel->nextfree = handlerlist_sentinel;
    struct handler *c = push_handler (Qunbound, CATCHER);
    eassert (c == handlerlist_sentinel);
-@@ -819,24 +843,37 @@ run_thread (void *state)
+@@ -819,24 +854,37 @@ run_thread (void *state)
  
    update_processes_for_thread_death (Fcurrent_thread ());
  
@@ -24903,7 +24937,7 @@ index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..bb1b732b3efe318464c65a3a2817c9e3
  
  #ifdef HAVE_NS
    ns_release_autorelease_pool (pool);
-@@ -878,8 +915,11 @@ finalize_one_thread (struct thread_state *state)
+@@ -878,8 +926,11 @@ finalize_one_thread (struct thread_state *state)
  {
    free_search_regs (&state->m_search_regs);
    free_search_regs (&state->m_saved_search_regs);
@@ -24917,7 +24951,7 @@ index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..bb1b732b3efe318464c65a3a2817c9e3
  }
  
  DEFUN ("make-thread", Fmake_thread, Smake_thread, 1, 3, 0,
-@@ -907,18 +947,27 @@ will be signaled.  */)
+@@ -907,18 +958,27 @@ will be signaled.  */)
  				    PVEC_THREAD);
    new_thread->function = function;
    new_thread->name = name;
@@ -24949,7 +24983,7 @@ index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..bb1b732b3efe318464c65a3a2817c9e3
  
    /* We'll need locking here eventually.  */
    new_thread->next_thread = all_threads;
-@@ -1106,7 +1155,7 @@ thread_join_callback (void *arg)
+@@ -1106,7 +1166,7 @@ thread_join_callback (void *arg)
  
    XSETTHREAD (thread, tstate);
    self->event_object = thread;
@@ -24958,7 +24992,7 @@ index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..bb1b732b3efe318464c65a3a2817c9e3
    while (thread_live_p (tstate) && NILP (self->error_symbol))
      sys_cond_wait (self->wait_condvar, &global_lock);
  
-@@ -1268,7 +1317,7 @@ in_current_thread (void)
+@@ -1268,7 +1328,7 @@ in_current_thread (void)
  void
  init_threads (void)
  {
@@ -24967,7 +25001,7 @@ index a2670f53f00a9e9bc9654c66e1f6357d30e76f06..bb1b732b3efe318464c65a3a2817c9e3
    sys_mutex_init (&global_lock);
    sys_mutex_lock (&global_lock);
    current_thread = &main_thread.s;
-@@ -1278,7 +1327,14 @@ init_threads (void)
+@@ -1278,7 +1338,14 @@ init_threads (void)
  
    main_thread.s.thread_id = sys_thread_self ();
    main_thread.s.buffer_disposition = Qnil;
@@ -27450,10 +27484,10 @@ index 0288e3a460e8aa322f208de875020b9fc14727dd..016057c07e5855d9f2f27b720d064c56
    (should (= (sxhash-equal (make-bool-vector 1000 t))
 diff --git a/test/src/igc-tests.el b/test/src/igc-tests.el
 new file mode 100644
-index 0000000000000000000000000000000000000000..e585cf6c8bede178e6870a5f8ea2f74634a20cdc
+index 0000000000000000000000000000000000000000..68eb1d90fd349a9ec0bca9b939c46cc778ee9764
 --- /dev/null
 +++ b/test/src/igc-tests.el
-@@ -0,0 +1,583 @@
+@@ -0,0 +1,599 @@
 +;;; igc-tests.el --- tests for src/igc.c  -*- lexical-binding: t -*-
 +
 +;; Copyright (C) 2024-2025 Free Software Foundation, Inc.
@@ -27932,6 +27966,22 @@ index 0000000000000000000000000000000000000000..e585cf6c8bede178e6870a5f8ea2f746
 +        (should (re-search-backward "
 +Quit
 +exited abnormally with code 255$"))))))
++
++(defvar igc-tests--bound nil)
++
++;; On macOS, MPS handles a memory barrier only in a registered thread.
++;; A new thread swaps the bindings of the previous one, so Emacs died of
++;; a bus error if it did that before registering.
++(ert-deftest igc-tests-thread-start-during-collection ()
++  "Start threads while the collector works."
++  (skip-unless (fboundp 'make-thread))
++  (let ((igc-tests--bound t)
++        (data (make-list 3000000 'x)))
++    (dotimes (i 1000)
++      (setq data (cons (make-list 2000 i) data))
++      (thread-join (make-thread #'ignore)))
++    (should data)
++    (should igc-tests--bound)))
 +
 +(ert-deftest igc-tests-thread-root-cleanup ()
 +  "Test that certain roots are destroyed when threads exists."
