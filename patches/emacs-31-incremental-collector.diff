@@ -7910,10 +7910,10 @@ index 0000000000000000000000000000000000000000..0a7634c5b47ecf39697c2a1e888a4cb8
 +#endif /* EMACS_IGC_TYPES_H */
 diff --git a/src/igc.c b/src/igc.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..077c407e345c932c77c6daf523ad2427f2ec40e7
+index 0000000000000000000000000000000000000000..3c2f8c53e2c33901b1b9ca54ae55f175e84c22a8
 --- /dev/null
 +++ b/src/igc.c
-@@ -0,0 +1,6731 @@
+@@ -0,0 +1,6751 @@
 +/* Incremental and generational GC using MPS.
 +   Copyright (C) 2024-2025 Free Software Foundation, Inc.
 +
@@ -12767,6 +12767,25 @@ index 0000000000000000000000000000000000000000..077c407e345c932c77c6daf523ad2427
 +  return false;
 +}
 +
++/* MPS keeps free memory, up to three quarters of what it holds.  With a
++   lower limit it would return the excess in one go when a collection
++   ends, while Emacs works.  So return it while Emacs waits, a little at
++   a time, until a quarter is left.  */
++static void
++return_free_memory (void)
++{
++  mps_arena_t arena = global_igc->arena;
++  double committed = mps_arena_committed (arena);
++  double spare = mps_arena_spare_committed (arena);
++  size_t step = (size_t) 1 << 26;
++  if (spare > committed / 4 + step)
++    {
++      double limit = mps_arena_spare (arena);
++      mps_arena_spare_set (arena, (spare - step) / committed);
++      mps_arena_spare_set (arena, limit);
++    }
++}
++
 +static bool inhibit_on_idle = false;
 +
 +static void
@@ -12791,6 +12810,7 @@ index 0000000000000000000000000000000000000000..077c407e345c932c77c6daf523ad2427
 +  inhibit_on_idle = true;
 +
 +  shrink_regexp_cache ();
++  return_free_memory ();
 +
 +  struct igc_buffer_it buffer_it = make_buffer_it ();
 +  IGC_WITH_CLOCK (clock, 0.1)
@@ -27484,10 +27504,10 @@ index 0288e3a460e8aa322f208de875020b9fc14727dd..016057c07e5855d9f2f27b720d064c56
    (should (= (sxhash-equal (make-bool-vector 1000 t))
 diff --git a/test/src/igc-tests.el b/test/src/igc-tests.el
 new file mode 100644
-index 0000000000000000000000000000000000000000..68eb1d90fd349a9ec0bca9b939c46cc778ee9764
+index 0000000000000000000000000000000000000000..63ef3a8d0515d7f408b0c89e6ee38ad454b10ed5
 --- /dev/null
 +++ b/test/src/igc-tests.el
-@@ -0,0 +1,599 @@
+@@ -0,0 +1,623 @@
 +;;; igc-tests.el --- tests for src/igc.c  -*- lexical-binding: t -*-
 +
 +;; Copyright (C) 2024-2025 Free Software Foundation, Inc.
@@ -27612,6 +27632,30 @@ index 0000000000000000000000000000000000000000..68eb1d90fd349a9ec0bca9b939c46cc7
 +         (igc--process-messages))
 +        (t
 +         (garbage-collect))))
++
++(ert-deftest igc-tests-return-free-memory ()
++  "Return free memory of the collector while Emacs waits."
++  :tags '(:igc)
++  (skip-unless (featurep 'mps))
++  ;; What MPS may keep free depends on the memory in use.
++  (let ((data (make-list 10000000 nil))
++        (excess (lambda ()
++                  (- (igc-tests--spare-committed)
++                     (/ (igc-tests--committed) 4))))
++        ;; Emacs does this when it checks its timers, if it has any.
++        (timer (run-at-time 1000 nil #'ignore)))
++    (with-timeout (60)
++      (while (< (funcall excess) (ash 1 27))
++        (thread-join
++         (make-thread (lambda () (ignore (make-list 10000000 nil)))))))
++    (should (>= (funcall excess) (ash 1 27)))
++    (unwind-protect
++        (with-timeout (30)
++          (while (> (funcall excess) (ash 1 26))
++            (sleep-for 0.01)))
++      (cancel-timer timer))
++    (should (<= (funcall excess) (ash 1 26)))
++    (should data)))
 +
 +(defun igc-tests--used-memory ()
 +  (cond ((featurep 'mps)
