@@ -7910,10 +7910,10 @@ index 0000000000000000000000000000000000000000..0a7634c5b47ecf39697c2a1e888a4cb8
 +#endif /* EMACS_IGC_TYPES_H */
 diff --git a/src/igc.c b/src/igc.c
 new file mode 100644
-index 0000000000000000000000000000000000000000..3c2f8c53e2c33901b1b9ca54ae55f175e84c22a8
+index 0000000000000000000000000000000000000000..57a877b6a5ca2056bd0f04edb3b5d7d81a6d9e74
 --- /dev/null
 +++ b/src/igc.c
-@@ -0,0 +1,6751 @@
+@@ -0,0 +1,6770 @@
 +/* Incremental and generational GC using MPS.
 +   Copyright (C) 2024-2025 Free Software Foundation, Inc.
 +
@@ -9012,6 +9012,11 @@ index 0000000000000000000000000000000000000000..3c2f8c53e2c33901b1b9ca54ae55f175
 +	 mps_arena_postmortem fails.  */
 +      if (old_state != IGC_STATE_DEAD)
 +	igc_postmortem ();
++#ifdef HAVE_MACGUI
++      /* MPS may have suspended the GUI thread for good, and shutting down
++	 would wait for it.  */
++      mac_gui_thread_crashed_p = true;
++#endif
 +      terminate_due_to_signal (SIGABRT, INT_MAX);
 +      break;
 +    }
@@ -10772,7 +10777,16 @@ index 0000000000000000000000000000000000000000..3c2f8c53e2c33901b1b9ca54ae55f175
 +    if (f->terminal)
 +      IGC_FIX12_PVEC (ss, &f->terminal);
 +
-+    if (!FRAME_INITIAL_P (f) && FRAME_LIVE_P (f))
++    /* What frames share must not be fixed through one of them: it changes
++       without a write to the frame, and MPS aborts on a reference that
++       it did not see come in.  There, the display info is a root.  */
++#if defined HAVE_MACGUI || defined HAVE_NTGUI
++    bool rooted_display_info = FRAME_WINDOW_P (f);
++#else
++    bool rooted_display_info = false;
++#endif
++
++    if (!rooted_display_info && !FRAME_INITIAL_P (f) && FRAME_LIVE_P (f))
 +      {
 +	/* This is typically stored in the display_info, e.g.
 +	   ns_display_info.  Check for being NULL anyway.  */
@@ -10795,8 +10809,11 @@ index 0000000000000000000000000000000000000000..3c2f8c53e2c33901b1b9ca54ae55f175
 +	if (*font_ptr)
 +	  IGC_FIX12_PVEC (ss, font_ptr);
 +#endif
-+	Lisp_Object *nle = &FRAME_DISPLAY_INFO (f)->name_list_element;
-+	IGC_FIX12_OBJ (ss, nle);
++	if (!rooted_display_info)
++	  {
++	    Lisp_Object *nle = &FRAME_DISPLAY_INFO (f)->name_list_element;
++	    IGC_FIX12_OBJ (ss, nle);
++	  }
 +      }
 +#endif /* HAVE_WINDOW_SYSTEM */
 +
@@ -11038,8 +11055,10 @@ index 0000000000000000000000000000000000000000..3c2f8c53e2c33901b1b9ca54ae55f175
 +{
 +  MPS_SCAN_BEGIN (ss)
 +  {
++    /* This fixes the name.  Fixing it again would show MPS the new
++       address as one the segment held before, which it does not
++       accept.  */
 +    IGC_FIX_CALL_FN (ss, m, fix_vectorlike);
-+    IGC_FIX12_OBJ (ss, &m->name);
 +  }
 +  MPS_SCAN_END (ss);
 +  return MPS_RES_OK;
@@ -27504,10 +27523,10 @@ index 0288e3a460e8aa322f208de875020b9fc14727dd..016057c07e5855d9f2f27b720d064c56
    (should (= (sxhash-equal (make-bool-vector 1000 t))
 diff --git a/test/src/igc-tests.el b/test/src/igc-tests.el
 new file mode 100644
-index 0000000000000000000000000000000000000000..63ef3a8d0515d7f408b0c89e6ee38ad454b10ed5
+index 0000000000000000000000000000000000000000..694cb515dcbe6b98f1f11331e1d8eea589c190bc
 --- /dev/null
 +++ b/test/src/igc-tests.el
-@@ -0,0 +1,623 @@
+@@ -0,0 +1,657 @@
 +;;; igc-tests.el --- tests for src/igc.c  -*- lexical-binding: t -*-
 +
 +;; Copyright (C) 2024-2025 Free Software Foundation, Inc.
@@ -28122,6 +28141,40 @@ index 0000000000000000000000000000000000000000..63ef3a8d0515d7f408b0c89e6ee38ad4
 +    (igc-tests--collect)
 +    (should finalizer-ran)
 +    (should key-was-present)))
++
++(defun igc-tests--collect-with-mutexes-in-use (mutexes depth)
++  "Collect while the stack holds DEPTH of MUTEXES."
++  (let ((mutex (aref mutexes (* 19 depth))))
++    (if (> depth 0)
++        (igc-tests--collect-with-mutexes-in-use mutexes (1- depth))
++      (igc--collect))
++    (mutex-name mutex)))
++
++(defun igc-tests--mutexes-in-use ()
++  (byte-compile 'igc-tests--collect-with-mutexes-in-use)
++  (let ((mutexes (make-vector 2000 nil))
++        (data nil))
++    (dotimes (i (length mutexes))
++      (aset mutexes i (make-mutex (format "mutex %d" i))))
++    (dotimes (i 30)
++      (push (make-list 500000 i) data))
++    (igc--collect)
++    ;; After small collections that move nothing of theirs, MPS knows
++    ;; which zones the segments of the mutexes refer to.
++    (dotimes (_ 60)
++      (make-list 1000000 nil))
++    ;; Then the names move to other zones.  MPS scans the mutexes in use
++    ;; where they are.
++    (dotimes (i 20)
++      (push (make-list 500000 i) data))
++    (igc-tests--collect-with-mutexes-in-use mutexes 100)
++    (length data)))
++
++(ert-deftest igc-tests-mutexes-in-use ()
++  "Collect while mutexes with names are in use."
++  :tags '(:igc)
++  (skip-unless (and (featurep 'mps) (fboundp 'make-mutex)))
++  (igc-tests--run-test-in-subrocess 'igc-tests--mutexes-in-use))
 +
 +;; This tests SAFE_ALLOCA in base64_encode_string_1 with a size that is
 +;; not a multiple of word size.
